@@ -1,0 +1,46 @@
+[package]
+name = "candela"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "Stella"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.34", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+raw-window-handle = "0.6"
+pluto-timeline-core = { path = "../Backend/timeline-core" }
+ffmpeg-next = { version = "=9.1.0", default-features = false, features = ["codec", "format", "static"] }
+rayon = "1.10"
+serde_json = "1"
+# GPU compositor ported from Stella. Same release set as Stella (readback path only,
+# so the WGL-interop patch of wgpu-hal is not needed).
+wgpu = "=0.19.4"
+pollster = "0.3"
+bytemuck = { version = "1.15", features = ["derive"] }
+rfd = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_System_LibraryLoader",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+window-vibrancy = "0.6"
+
+# dev builds: slightly optimised so egui stays smooth, deps fully optimised
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
+
+# fast CI release: thin LTO + parallel codegen builds much quicker than fat LTO
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+panic = "abort"
+strip = true

@@ -1,0 +1,362 @@
+// Real media: import, background decoding (Stella's decoder) and the timeline (Stella's timeline-core).
+use super::*;
+use crate::decoder::{DecodedFrame, DecoderPool};
+use pluto_timeline_core::{Clip, TrackId};
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+pub const WAVEFORM_HZ: f64 = 40.0;
+const FILMSTRIP_COUNT: usize = 10;
+
+pub struct Media {
+    pub path: String,
+    pub name: String,
+    pub duration: f64,
+    pub thumb: Option<egui::TextureHandle>,
+    pub thumbs: Vec<(f64, egui::TextureHandle)>,
+    pub waveform: Option<Vec<f32>>,
+}
+
+/// Compose: timeline snapshot, timeline seconds, output size.
+pub enum Job {
+    Thumb(String),
+    Filmstrip(String, f64),
+    Waveform(String),
+    Compose(std::sync::Arc<crate::compose::Snapshot>, f64, u32, u32),
+}
+
+pub enum Done {
+    Thumb(String, Result<DecodedFrame, String>),
+    Filmstrip(String, Vec<(f64, DecodedFrame)>),
+    Waveform(String, Vec<f32>),
+    Composed(Result<(u32, u32, Vec<u8>), String>),
+}
+
+/// Preview canvas (16:9). Export renders the same layout at 1920x1080.
+pub const PREVIEW_W: u32 = 960;
+pub const PREVIEW_H: u32 = 540;
+
+pub fn is_still(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".bmp", ".tga", ".webp"].iter().any(|e| p.ends_with(e))
+}
+
+pub fn is_audio(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    [".mp3", ".wav", ".aac", ".m4a", ".ogg", ".flac"].iter().any(|e| p.ends_with(e))
+}
+
+fn extract_waveform(path: &str) -> Vec<f32> {
+    if is_still(path) { return Vec::new(); }
+    ffmpeg_next::init().ok();
+    let Ok(mut ictx) = ffmpeg_next::format::input(path) else { return Vec::new(); };
+    let Some(stream) = ictx.streams().best(ffmpeg_next::media::Type::Audio) else { return Vec::new(); };
+    let stream_idx = stream.index();
+    let tb = f64::from(stream.time_base());
+    let Ok(ctx) = ffmpeg_next::codec::context::Context::from_parameters(stream.parameters()) else { return Vec::new(); };
+    let Ok(mut decoder) = ctx.decoder().audio() else { return Vec::new(); };
+
+    let mut peaks: Vec<f32> = Vec::new();
+    let mut sample_cursor: usize = 0;
+
+    let mut process_frame = |frame: &ffmpeg_next::frame::Audio| {
+        use ffmpeg_next::format::{sample::Type, Sample};
+        let samples = frame.samples();
+        let channels = frame.channels().max(1) as usize;
+        let rate = frame.rate().max(1) as f64;
+        if samples == 0 { return; }
+        let start_sec = frame.pts()
+            .map(|pts| (pts as f64 * tb).max(0.0))
+            .unwrap_or_else(|| sample_cursor as f64 / rate);
+        sample_cursor += samples;
+
+        let fmt = frame.format();
+        let planes = frame.planes();
+        let mut amp_at = |s: usize| -> f32 {
+            let mut peak = 0.0f32;
+            match fmt {
+                Sample::F32(Type::Planar) => {
+                    for ch in 0..channels.min(planes) {
+                        let d = frame.data(ch);
+                        if let Some(b) = d.get(s * 4..s * 4 + 4) {
+                            peak = peak.max(f32::from_le_bytes([b[0], b[1], b[2], b[3]]).abs());
+                        }
+                    }
+                }
+                Sample::F32(Type::Packed) => {
+                    let d = frame.data(0);
+                    for ch in 0..channels {
+                        let o = (s * channels + ch) * 4;
+                        if let Some(b) = d.get(o..o + 4) {
+                            peak = peak.max(f32::from_le_bytes([b[0], b[1], b[2], b[3]]).abs());
+                        }
+                    }
+                }
+                Sample::I16(Type::Planar) => {
+                    for ch in 0..channels.min(planes) {
+                        let d = frame.data(ch);
+                        if let Some(b) = d.get(s * 2..s * 2 + 2) {
+                            peak = peak.max((i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).abs());
+                        }
+                    }
+                }
+                Sample::I16(Type::Packed) => {
+                    let d = frame.data(0);
+                    for ch in 0..channels {
+                        let o = (s * channels + ch) * 2;
+                        if let Some(b) = d.get(o..o + 2) {
+                            peak = peak.max((i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).abs());
+                        }
+                    }
+                }
+                Sample::I32(Type::Planar) => {
+                    for ch in 0..channels.min(planes) {
+                        let d = frame.data(ch);
+                        if let Some(b) = d.get(s * 4..s * 4 + 4) {
+                            peak = peak.max((i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 / 2147483648.0).abs());
+                        }
+                    }
+                }
+                Sample::I32(Type::Packed) => {
+                    let d = frame.data(0);
+                    for ch in 0..channels {
+                        let o = (s * channels + ch) * 4;
+                        if let Some(b) = d.get(o..o + 4) {
+                            peak = peak.max((i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 / 2147483648.0).abs());
+                        }
+                    }
+                }
+                Sample::U8(Type::Planar) => {
+                    for ch in 0..channels.min(planes) {
+                        if let Some(&b) = frame.data(ch).get(s) {
+                            peak = peak.max(((b as f32 - 128.0) / 128.0).abs());
+                        }
+                    }
+                }
+                Sample::U8(Type::Packed) => {
+                    let d = frame.data(0);
+                    for ch in 0..channels {
+                        if let Some(&b) = d.get(s * channels + ch) {
+                            peak = peak.max(((b as f32 - 128.0) / 128.0).abs());
+                        }
+                    }
+                }
+                Sample::F64(Type::Planar) => {
+                    for ch in 0..channels.min(planes) {
+                        let d = frame.data(ch);
+                        if let Some(b) = d.get(s * 8..s * 8 + 8) {
+                            let v = f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f32;
+                            peak = peak.max(v.abs());
+                        }
+                    }
+                }
+                Sample::F64(Type::Packed) => {
+                    let d = frame.data(0);
+                    for ch in 0..channels {
+                        let o = (s * channels + ch) * 8;
+                        if let Some(b) = d.get(o..o + 8) {
+                            let v = f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f32;
+                            peak = peak.max(v.abs());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            peak.clamp(0.0, 1.0)
+        };
+
+        for s in 0..samples {
+            let t = start_sec + s as f64 / rate;
+            let bucket = (t * WAVEFORM_HZ).floor().max(0.0) as usize;
+            if bucket >= peaks.len() { peaks.resize(bucket + 1, 0.0); }
+            let a = amp_at(s);
+            if a > peaks[bucket] { peaks[bucket] = a; }
+        }
+    };
+
+    let mut decoded = ffmpeg_next::frame::Audio::empty();
+    for (stream, packet) in ictx.packets() {
+        if stream.index() != stream_idx { continue; }
+        if decoder.send_packet(&packet).is_ok() {
+            while decoder.receive_frame(&mut decoded).is_ok() {
+                process_frame(&decoded);
+            }
+        }
+    }
+    let _ = decoder.send_eof();
+    while decoder.receive_frame(&mut decoded).is_ok() {
+        process_frame(&decoded);
+    }
+    peaks
+}
+
+pub fn worker(ctx: egui::Context) -> (Sender<Job>, Receiver<Done>) {
+    let (tx, jobs) = channel::<Job>();
+    let (out, rx) = channel::<Done>();
+    std::thread::spawn(move || {
+        let mut pool = DecoderPool::with_cache_budget(192 * 1024 * 1024);
+        for job in jobs {
+            let done = match job {
+                Job::Thumb(path) => {
+                    let f = if is_still(&path) { pool.still_frame(&path, 256) } else if is_audio(&path) { Err("Audio".into()) } else { pool.frame_at("thumb", &path, 0., 256, false) };
+                    Done::Thumb(path, f)
+                }
+                Job::Filmstrip(path, duration) => {
+                    let mut strip = Vec::new();
+                    if !is_still(&path) && !is_audio(&path) && duration > 0.0 {
+                        for k in 0..FILMSTRIP_COUNT {
+                            let t = duration * (k as f64 + 0.5) / FILMSTRIP_COUNT as f64;
+                            if let Ok(f) = pool.frame_at("strip", &path, t, 160, false) {
+                                strip.push((t, f));
+                            }
+                        }
+                    }
+                    Done::Filmstrip(path, strip)
+                }
+                Job::Waveform(path) => Done::Waveform(path.clone(), extract_waveform(&path)),
+                Job::Compose(snap, at, w, h) => Done::Composed(
+                    crate::compose::render_frame(&snap, &mut pool, at, w, h, false).map(|(pixels, _)| (w, h, pixels)),
+                ),
+            };
+            if out.send(done).is_err() { break; }
+            ctx.request_repaint();
+        }
+    });
+    (tx, rx)
+}
+
+fn texture(ctx: &egui::Context, name: &str, f: &DecodedFrame) -> egui::TextureHandle {
+    let img = egui::ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &f.rgba);
+    ctx.load_texture(name, img, egui::TextureOptions::LINEAR)
+}
+
+/// Draws a texture inside `r`, keeping its aspect ratio.
+pub fn fit(p: &egui::Painter, t: &egui::TextureHandle, r: Rect) {
+    let s = t.size_vec2();
+    let k = (r.width() / s.x).min(r.height() / s.y);
+    p.image(t.id(), Rect::from_center_size(r.center(), s * k), Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)), Color32::WHITE);
+}
+
+/// Draws a texture filling `r` (cover/crop to aspect).
+pub fn fill(p: &egui::Painter, t: &egui::TextureHandle, r: Rect) {
+    let s = t.size_vec2();
+    if s.x <= 0. || s.y <= 0. || r.width() <= 0. || r.height() <= 0. { return; }
+    let ar = r.width() / r.height();
+    let tar = s.x / s.y;
+    let uv = if tar > ar {
+        let keep = ar / tar;
+        let pad = (1. - keep) * 0.5;
+        Rect::from_min_max(pos2(pad, 0.), pos2(1. - pad, 1.))
+    } else {
+        let keep = tar / ar;
+        let pad = (1. - keep) * 0.5;
+        Rect::from_min_max(pos2(0., pad), pos2(1., 1. - pad))
+    };
+    p.image(t.id(), r, uv, Color32::WHITE);
+}
+
+/// Draws real audio waveform peaks inside `r`.
+pub fn draw_waveform(p: &egui::Painter, r: Rect, peaks: &[f32], offset: f64, duration: f64, col: Color32, centered: bool) {
+    if peaks.is_empty() || r.width() <= 2. || r.height() <= 2. || duration <= 0. { return; }
+    let step = 3.0f32;
+    let bars = (r.width() / step).floor().max(1.) as usize;
+    let i0 = (offset * WAVEFORM_HZ).max(0.);
+    let span = (duration * WAVEFORM_HZ).max(1.);
+    for b in 0..bars {
+        let a = (i0 + span * (b as f64 / bars as f64)).floor() as usize;
+        let z = (i0 + span * ((b + 1) as f64 / bars as f64)).ceil() as usize;
+        let a = a.min(peaks.len().saturating_sub(1));
+        let z = z.max(a + 1).min(peaks.len());
+        let amp = peaks[a..z].iter().copied().fold(0.0f32, f32::max).clamp(0., 1.).powf(0.7);
+        let x = r.left() + (b as f32 + 0.5) * step;
+        if centered {
+            let hh = (amp * r.height() * 0.44).max(1.);
+            p.line_segment([pos2(x, r.center().y - hh), pos2(x, r.center().y + hh)], Stroke::new(1.5, col));
+        } else {
+            let h = (amp * r.height() * 0.88).max(1.);
+            p.line_segment([pos2(x, r.bottom() - 1.), pos2(x, r.bottom() - 1. - h)], Stroke::new(1.5, col));
+        }
+    }
+}
+
+impl Editor {
+    /// Timeline length shown in seconds (at least 30).
+    pub fn length(&self) -> f32 { self.timeline.clips.iter().map(|c| c.end()).fold(30., f64::max) as f32 }
+
+    pub fn end_of_clips(&self) -> f32 { self.timeline.clips.iter().map(|c| c.end()).fold(0., f64::max) as f32 }
+
+    pub fn import(&mut self) {
+        let Some(files) = rfd::FileDialog::new()
+            .add_filter("Media", &["mp4", "mov", "mkv", "webm", "avi", "mp3", "wav", "aac", "m4a", "ogg", "flac", "png", "jpg", "jpeg", "bmp", "tga", "webp"])
+            .pick_files() else { return };
+        for file in files {
+            let path = file.to_string_lossy().into_owned();
+            if self.library.iter().any(|m| m.path == path) { continue; }
+            let duration = if is_still(&path) { 5. } else {
+                ffmpeg_next::init().ok();
+                match ffmpeg_next::format::input(&path) {
+                    Ok(i) if i.duration() > 0 => i.duration() as f64 / 1_000_000.,
+                    _ => { self.status = format!("Could not read {path}"); continue; }
+                }
+            };
+            let name = file.file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+            if let Some(w) = &self.jobs {
+                if !is_audio(&path) { w.send(Job::Thumb(path.clone())).ok(); }
+                if !is_still(&path) && !is_audio(&path) { w.send(Job::Filmstrip(path.clone(), duration)).ok(); }
+                if !is_still(&path) { w.send(Job::Waveform(path.clone())).ok(); }
+            }
+            self.library.push(Media { path, name, duration, thumb: None, thumbs: Vec::new(), waveform: None });
+        }
+    }
+
+    /// Appends a library item to the end of V1 (or A1 for audio-only files).
+    pub fn add_to_timeline(&mut self, i: usize) {
+        let Some(m) = self.library.get(i) else { return };
+        self.next_id += 1;
+        let track = if is_audio(&m.path) { TrackId::A1 } else { TrackId::V1 };
+        let mut clip = Clip {
+            id: format!("clip{}", self.next_id), track, start: self.end_of_clips() as f64,
+            duration: m.duration, label: m.name.clone(), linked_clip_id: None, extra: Default::default(),
+        };
+        clip.extra.insert("path".into(), m.path.clone().into());
+        if let Err(e) = self.timeline.add_clip(clip) { self.status = format!("{e:?}"); }
+    }
+
+    /// Collects finished renders and asks for the frame under the playhead.
+    pub fn pump(&mut self, ctx: &egui::Context) {
+        while let Some(done) = self.done.as_ref().and_then(|r| r.try_recv().ok()) {
+            match done {
+                Done::Thumb(path, Ok(f)) => {
+                    if let Some(m) = self.library.iter_mut().find(|m| m.path == path) { m.thumb = Some(texture(ctx, &path, &f)); }
+                }
+                Done::Filmstrip(path, frames) => {
+                    if let Some(m) = self.library.iter_mut().find(|m| m.path == path) {
+                        m.thumbs = frames.into_iter().enumerate()
+                            .map(|(k, (t, f))| (t, texture(ctx, &format!("{path}#strip{k}"), &f)))
+                            .collect();
+                    }
+                }
+                Done::Waveform(path, peaks) => {
+                    if let Some(m) = self.library.iter_mut().find(|m| m.path == path) {
+                        m.waveform = Some(peaks);
+                    }
+                }
+                Done::Composed(Ok((w, h, pixels))) => {
+                    let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &pixels);
+                    self.preview = Some(ctx.load_texture("preview", img, egui::TextureOptions::LINEAR));
+                    self.busy = false;
+                }
+                Done::Composed(Err(e)) => { self.status = e; self.busy = false; }
+                Done::Thumb(_, Err(e)) => { if e != "Audio" { self.status = e; } }
+            }
+        }
+        let t = (self.head as f64 * 30.).floor() / 30.;
+        let snap = std::sync::Arc::new(self.snapshot());
+        if !crate::compose::has_picture(&snap, t) { self.preview = None; self.shown = None; return; }
+        // one request in flight; the newest position/edit is picked up when it returns
+        let key = ((t * 30.).round() as i64, snap.sig);
+        if !self.busy && self.shown != Some(key) {
+            if let Some(w) = &self.jobs { self.busy = w.send(Job::Compose(snap, t, PREVIEW_W, PREVIEW_H)).is_ok(); }
+            self.shown = Some(key);
+        }
+    }
+}

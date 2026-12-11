@@ -1,0 +1,230 @@
+
+name: Build Stella for Windows
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  windows-package:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # Restores Cargo's crate downloads and compiled dependency artifacts.
+      # Backend is the Cargo workspace root, so its target directory is Backend/target.
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            Backend -> target
+            Frontend -> target
+          cache-on-failure: true
+
+      - name: Prepare WGPU WGL texture sharing
+        shell: pwsh
+        run: ./Backend/scripts/prepare-wgpu-gl-share.ps1
+
+      # Cache the extracted static decoder SDK so the large archive is fetched only on a miss.
+      - name: Cache static FFmpeg decoder SDK
+        id: ffmpeg-static-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ffmpeg-decode-static
+          key: ffmpeg-static-${{ runner.os }}-${{ runner.arch }}-v9.0.2-3
+
+      # LLVM is installed into Program Files on a cache miss and reused on later runs.
+      # Bump llvm-cache-v1 if you intentionally want to refresh the LLVM version.
+      - name: Cache LLVM libclang installation
+        id: llvm-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\Program Files\LLVM
+          key: llvm-cache-v1-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install static FFmpeg decoder libraries and libclang
+        shell: pwsh
+        run: |
+          $version = 'v9.0.2-3'
+          $archiveName = 'ffmpeg-decode-static-x86_64-pc-windows-msvc.tar.xz'
+          $archive = Join-Path $env:RUNNER_TEMP $archiveName
+          $extract = Join-Path $env:RUNNER_TEMP 'ffmpeg-decode-static'
+          $header = Join-Path $extract 'include/libavcodec/avcodec.h'
+          $library = Join-Path $extract 'lib/avcodec.lib'
+
+          # A valid cache hit skips both the network download and extraction.
+          if (-not (Test-Path $header) -or -not (Test-Path $library)) {
+            Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction SilentlyContinue
+            $url = "https://github.com/martinfrancois/ffmpeg-decode-static/releases/download/$version/$archiveName"
+            Invoke-WebRequest -Uri $url -OutFile $archive
+            $expectedSha256 = '7821646cb2183f20ef714acaa54575a25d2fe9e50d46bb497e156324d125d766'
+            $actualSha256 = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualSha256 -ne $expectedSha256) {
+              throw "Static FFmpeg decoder archive checksum mismatch: $actualSha256"
+            }
+            New-Item -ItemType Directory -Path $extract -Force | Out-Null
+            tar.exe -xf $archive -C $extract
+          }
+          if (-not (Test-Path $header) -or -not (Test-Path $library)) {
+            throw 'The static FFmpeg decoder archive did not contain the expected MSVC headers and libraries'
+          }
+          "FFMPEG_DIR=$($extract -replace '\\','/')" | Add-Content -Path $env:GITHUB_ENV
+
+          $llvmBin = Join-Path $env:ProgramFiles 'LLVM/bin'
+          if (-not (Test-Path (Join-Path $llvmBin 'libclang.dll'))) {
+            choco install llvm --no-progress --yes
+          }
+          if (-not (Test-Path (Join-Path $llvmBin 'libclang.dll'))) {
+            $clang = Get-ChildItem -Path $env:ProgramFiles -Filter libclang.dll -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $clang) { throw 'libclang.dll was not found; ffmpeg-sys-next needs LLVM/libclang for binding generation' }
+            $llvmBin = $clang.DirectoryName
+          }
+          "LIBCLANG_PATH=$llvmBin" | Add-Content -Path $env:GITHUB_ENV
+          $llvmBin | Add-Content -Path $env:GITHUB_PATH
+
+      # whisper-rs builds whisper.cpp from source with CMake during Cargo builds.
+      - name: Verify CMake for whisper.cpp
+        shell: pwsh
+        run: |
+          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+            throw 'CMake is required to build whisper-rs/whisper.cpp but was not found on PATH.'
+          }
+          cmake --version
+
+      - name: Test timeline core
+        run: cargo test --manifest-path Backend/Cargo.toml -p pluto-timeline-core
+
+      - name: Test preview parameter mapping and media thumbnails
+        run: cargo test --manifest-path Backend/Cargo.toml -p pluto-backend-ffi
+
+      - name: Build Stella (Rust frontend)
+        run: cargo build --release --manifest-path Frontend/Cargo.toml
+
+      - name: Stage Stella.exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path ci-build/out/dist -Force | Out-Null
+          Copy-Item Frontend\target\release\Stella.exe ci-build\out\dist\Stella.exe -Force
+
+      - name: Package FFmpeg decoder build materials
+        shell: pwsh
+        run: |
+          $decoderDir = Join-Path ci-build\out\dist 'ffmpeg-decode-static'
+          New-Item -ItemType Directory -Path $decoderDir -Force | Out-Null
+          Copy-Item (Join-Path $env:FFMPEG_DIR 'BUILD-INFO') $decoderDir -Force
+          Copy-Item (Join-Path $env:FFMPEG_DIR 'licenses') $decoderDir -Recurse -Force
+          Copy-Item (Join-Path $env:FFMPEG_DIR 'lib') $decoderDir -Recurse -Force
+          Copy-Item (Join-Path $env:FFMPEG_DIR 'include') $decoderDir -Recurse -Force
+          @'
+          Stella links the LGPL-2.1-or-later decode-only FFmpeg libraries from:
+          https://github.com/martinfrancois/ffmpeg-decode-static
+          The exact archive, upstream source versions, checksums and build configuration are recorded in BUILD-INFO.
+          See the licenses directory for FFmpeg, dav1d and zlib license texts.
+          The FFmpeg command-line tools bundled in the full package are distributed separately and have their own GPL notices.
+          '@ | Set-Content -LiteralPath (Join-Path $decoderDir 'THIRD_PARTY_NOTICES.txt') -Encoding UTF8
+
+      - name: Package third-party model notices (no model weights)
+        shell: pwsh
+        run: |
+          Copy-Item -LiteralPath WHISPER_MODEL_NOTICES.md -Destination ci-build/out/dist/WHISPER_MODEL_NOTICES.md -Force
+          if (Get-ChildItem -Path ci-build/out/dist -Filter 'ggml-*.bin' -Recurse -ErrorAction SilentlyContinue) {
+            throw 'Whisper model binaries must be downloaded by the user and must not be included in Stella artifacts.'
+          }
+
+      - name: Package UI icons
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path ci-build/out/dist/Icons -Force | Out-Null
+          Copy-Item -Path Icons\* -Destination ci-build/out/dist/Icons -Recurse -Force
+
+      - name: Upload lightweight Stella package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Stella-Windows-x64-lite
+          path: ci-build/out/dist/*
+          if-no-files-found: error
+
+      # The full FFmpeg runtime ZIP is large. Cache the compressed archive so
+      # package builds do not download it again. Bump ffmpeg-runtime-cache-v1
+      # when you want to fetch the latest upstream FFmpeg build again.
+      - name: Cache FFmpeg runtime archive
+        id: ffmpeg-runtime-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ffmpeg-win64.zip
+          key: ffmpeg-runtime-cache-v1-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Bundle FFmpeg runtime
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'ffmpeg-win64.zip'
+          $extract = Join-Path $env:RUNNER_TEMP 'ffmpeg-win64'
+          $url = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip'
+          if (-not (Test-Path $archive)) {
+            Invoke-WebRequest -Uri $url -OutFile $archive
+          }
+          if (Test-Path $extract) {
+            Remove-Item -LiteralPath $extract -Recurse -Force
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $extract -Force
+          $bin = Get-ChildItem -LiteralPath $extract -Directory -Filter bin -Recurse | Select-Object -First 1
+          if (-not $bin) { throw 'FFmpeg archive did not contain a bin directory' }
+          $dest = Join-Path (Resolve-Path ci-build/out/dist).Path 'ffmpeg'
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+          Copy-Item -Path (Join-Path $bin.FullName '*') -Destination $dest -Recurse -Force
+          Copy-Item -LiteralPath LICENSE -Destination (Join-Path $dest 'LICENSE-GPL-3.txt') -Force
+          Get-ChildItem -LiteralPath $extract -Recurse -File | Where-Object { $_.Name -match '^(LICENSE|COPYING|README)' } | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dest $_.Name) -Force
+          }
+          $notice = @'
+          FFmpeg is provided by BtbN/FFmpeg-Builds using a GPL shared Windows x64 build.
+          Source and corresponding build project: https://github.com/FFmpeg/FFmpeg and https://github.com/BtbN/FFmpeg-Builds
+          Build archive: ffmpeg-master-latest-win64-gpl-shared.zip (resolved at workflow run time)
+          FFmpeg is licensed under the GNU General Public License version 3 or later.
+          This package includes FFmpeg executable files and their shared runtime DLLs.
+          '@
+          $notice | Set-Content -LiteralPath (Join-Path $dest 'THIRD_PARTY_NOTICES.txt') -Encoding UTF8
+
+      - name: Upload Stella package with FFmpeg
+        uses: actions/upload-artifact@v4
+        with:
+          name: Stella-Windows-x64-full
+          path: ci-build/out/dist/*
+          if-no-files-found: error
+
+      # Keep the existing ZIP-style package artifacts and publish the same full
+      # runtime as a regular per-user Windows installer as an additional artifact.
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress --yes
+
+      - name: Build Stella installer
+        shell: pwsh
+        run: |
+          $candidates = @(
+            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+            (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
+          )
+          $iscc = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $iscc) { throw 'Inno Setup compiler (ISCC.exe) was not found after installation.' }
+          Push-Location Installer
+          try {
+            & $iscc 'Stella.iss'
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+          }
+          if (-not (Test-Path -LiteralPath 'ci-build\out\installer\Stella-Setup-x64.exe')) {
+            throw 'Stella installer output was not created.'
+          }
+
+      - name: Upload Stella installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: Stella-Windows-x64-Installer
+          path: ci-build/out/installer/Stella-Setup-x64.exe
+          if-no-files-found: error
