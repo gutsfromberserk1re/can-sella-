@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use crate::decoder::DecoderPool;
 use crate::edit::offset;
-use crate::gpu::{GpuLayerFrame, GpuPreviewRenderer, LayerUniforms};
+use crate::gpu::{GpuLayerFrame, GpuPreviewRenderer, LayerUniforms, SharedGlPreviewFrame};
 use crate::media::is_still;
 
 /// Everything the renderer needs, detached from the UI so a worker thread can own it.
@@ -48,7 +48,7 @@ impl Snapshot {
 pub fn props_from_vals(get: &dyn Fn(&str, f32) -> f32) -> Value {
     let signed = |k: &str| ((get(k, 0.5) * 2. - 1.) * 100.) as f64;
     let scale = (get("t.scale", 0.5) * 200.) as f64;
-    json!({
+    let mut v = json!({
         "transform": {
             "scale": { "w": scale, "h": scale },
             "rotation": (get("t.rot", 0.) * 360.) as f64,
@@ -65,7 +65,89 @@ pub fn props_from_vals(get: &dyn Fn(&str, f32) -> f32) -> Value {
             },
             "color": { "temperature": signed("c.temp"), "saturation": signed("c.sat"), "vibrance": signed("c.vib") },
         },
-    })
+    });
+    v["colors"]["hsl"] = hsl_from_vals(get);
+    v["colors"]["grading"] = grading_from_vals(get, signed("c.tint") / 100.);
+    v["effects"] = effects_from_vals(get);
+    v
+}
+
+/// Colour wheel keys: (x, y, luma) per wheel. x/y are the wheel's on-screen offset (unit disc, y down).
+pub const WHEEL_KEYS: [[&str; 3]; 4] = [
+    ["w.lx", "w.ly", "w.ll"], // shadows
+    ["w.mx", "w.my", "w.ml"], // midtones
+    ["w.hx", "w.hy", "w.hl"], // highlights
+    ["w.ox", "w.oy", "w.ol"], // master (added to all three)
+];
+/// HSL mixer keys: hue / saturation / lightness for "all" and the eight hue bands.
+pub const HSL_KEYS: [[&str; 3]; 9] = [
+    ["hsl0.h", "hsl0.s", "hsl0.l"], ["hsl1.h", "hsl1.s", "hsl1.l"], ["hsl2.h", "hsl2.s", "hsl2.l"],
+    ["hsl3.h", "hsl3.s", "hsl3.l"], ["hsl4.h", "hsl4.s", "hsl4.l"], ["hsl5.h", "hsl5.s", "hsl5.l"],
+    ["hsl6.h", "hsl6.s", "hsl6.l"], ["hsl7.h", "hsl7.s", "hsl7.l"], ["hsl8.h", "hsl8.s", "hsl8.l"],
+];
+/// Per-effect inspector keys (same order as the Effects tab tiles): applied, amount, radius.
+pub const FX_ON: [&str; 8] = ["fx0.on", "fx1.on", "fx2.on", "fx3.on", "fx4.on", "fx5.on", "fx6.on", "fx7.on"];
+pub const FX_AMOUNT: [&str; 8] = ["fx0.a", "fx1.a", "fx2.a", "fx3.a", "fx4.a", "fx5.a", "fx6.a", "fx7.a"];
+pub const FX_RADIUS: [&str; 8] = ["fx0.r", "fx1.r", "fx2.r", "fx3.r", "fx4.r", "fx5.r", "fx6.r", "fx7.r"];
+/// Every inspector key stored per clip (besides keyframes).
+pub fn look_keys() -> Vec<&'static str> {
+    let mut k = vec!["t.scale", "t.rot", "t.op", "t.x", "t.y", "c.exp", "c.con", "c.bri", "c.hi", "c.blk", "c.sh", "c.temp", "c.tint", "c.sat", "c.vib"];
+    for w in WHEEL_KEYS { k.extend(w); }
+    for h in HSL_KEYS { k.extend(h); }
+    k.extend(FX_ON); k.extend(FX_AMOUNT); k.extend(FX_RADIUS);
+    k
+}
+
+/// Stella schema `props.colors.hsl.<band>`: hue in degrees, saturation / lightness in -100..100.
+fn hsl_from_vals(get: &dyn Fn(&str, f32) -> f32) -> Value {
+    let mut bands = serde_json::Map::new();
+    for (i, [h, s, l]) in HSL_KEYS.iter().enumerate() {
+        bands.insert(i.to_string(), json!({
+            "hue": ((get(h, 0.5) - 0.5) * 360.) as f64,
+            "saturation": ((get(s, 0.5) - 0.5) * 200.) as f64,
+            "lightness": ((get(l, 0.5) - 0.5) * 200.) as f64,
+        }));
+    }
+    Value::Object(bands)
+}
+
+/// Stella schema `props.colors.grading.{shadows,tint,highlights}` = {hue deg, amount 0..100}.
+/// "tint" is Stella's name for the midtone band. The master wheel and the Tint slider
+/// (green <-> magenta) are folded into all three bands as extra vectors on the same wheel plane.
+fn grading_from_vals(get: &dyn Fn(&str, f32) -> f32, tint: f64) -> Value {
+    let wheel = |k: &[&str; 3]| (get(k[0], 0.) as f64, get(k[1], 0.) as f64);
+    let master = wheel(&WHEEL_KEYS[3]);
+    // direction on the UI wheel for a hue in degrees (UI wheel hue = atan2(y, x) + 100 degrees)
+    let toward = |hue_deg: f64, amount: f64| { let a = (hue_deg - 100.).to_radians(); (a.cos() * amount, a.sin() * amount) };
+    let tint_vec = if tint >= 0. { toward(300., tint * 0.5) } else { toward(120., -tint * 0.5) };
+    let band = |k: &[&str; 3]| {
+        let (x, y) = wheel(k);
+        let (x, y) = (x + master.0 + tint_vec.0, y + master.1 + tint_vec.1);
+        let amount = (x.hypot(y).min(1.) * 100.).round();
+        let hue = (y.atan2(x).to_degrees() + 100.).rem_euclid(360.);
+        json!({ "hue": hue, "amount": amount })
+    };
+    json!({ "shadows": band(&WHEEL_KEYS[0]), "tint": band(&WHEEL_KEYS[1]), "highlights": band(&WHEEL_KEYS[2]) })
+}
+
+/// Stella schema `props.effects.*` for the eight Effects-tab tiles.
+fn effects_from_vals(get: &dyn Fn(&str, f32) -> f32) -> Value {
+    let mut fx = serde_json::Map::new();
+    let on = |i: usize| get(FX_ON[i], 0.) > 0.5;
+    let amount = |i: usize| (get(FX_AMOUNT[i], 0.4) * 100.) as f64; // 0..100 %
+    let radius = |i: usize| (get(FX_RADIUS[i], 0.24) * 50.) as f64; // 0..50 px
+    if on(0) { fx.insert("blur".into(), json!({ "enabled": true, "amount": amount(0), "mode": "gaussian" })); }
+    if on(1) { fx.insert("halation".into(), json!({ "enabled": true, "amount": amount(1), "radius": (radius(1) * 1.3).clamp(1., 64.), "threshold": 70, "warmth": 70 })); }
+    if on(2) { fx.insert("vignette".into(), json!({ "enabled": true, "amount": amount(2), "midpoint": 50, "feather": 50, "roundness": 0 })); }
+    if on(3) { fx.insert("grain".into(), json!({ "enabled": true, "amount": amount(3), "size": 30, "roughness": 50 })); }
+    if on(4) { fx.insert("sharpen".into(), json!({ "enabled": true, "amount": amount(4), "radius": radius(4).clamp(3., 23.), "threshold": 10 })); }
+    if on(5) { fx.insert("chromatic".into(), json!({ "enabled": true, "amount": amount(5), "offset": 0, "angle": 0 })); }
+    if on(6) { fx.insert("pixelate".into(), json!({ "enabled": true, "size": radius(6).max(2.), "blend": 100 })); }
+    if on(7) { // "Glitch": no dedicated effect in the shader, so scanlines plus a slight wobble
+        fx.insert("scanlines".into(), json!({ "enabled": true, "spacing": 4, "amount": amount(7) }));
+        fx.insert("sineWaves".into(), json!({ "enabled": true, "amount": amount(7) * 0.3, "frequency": 3.5, "speed": 1.2 }));
+    }
+    Value::Object(fx)
 }
 
 /// One keyframed inspector property: key name, its keys `(time, normalised value)` and easing preset.
@@ -203,6 +285,29 @@ pub fn has_picture(snap: &Snapshot, at: f64) -> bool {
 /// With `lenient` a layer that fails to decode is skipped instead of failing the
 /// frame; the second value counts skipped layers.
 pub fn render_frame(snap: &Snapshot, pool: &mut DecoderPool, at: f64, width: u32, height: u32, lenient: bool) -> Result<(Vec<u8>, usize), String> {
+    let (frames, skipped) = collect_layers(snap, pool, at, width, height, lenient)?;
+    let layers = as_gpu_layers(&frames);
+    GpuPreviewRenderer::composite_rgba(&layers, width, height).map(|p| (p, skipped))
+}
+
+/// Same frame, but left on the GPU as a native GL texture shared with the UI
+/// (Windows WGL only; errors elsewhere so the caller falls back to `render_frame`).
+pub fn render_frame_shared(snap: &Snapshot, pool: &mut DecoderPool, at: f64, width: u32, height: u32) -> Result<SharedGlPreviewFrame, String> {
+    let (frames, _) = collect_layers(snap, pool, at, width, height, false)?;
+    let layers = as_gpu_layers(&frames);
+    GpuPreviewRenderer::composite_shared_gl(&layers, width, height)
+}
+
+type LayerSet = Vec<(String, crate::decoder::DecodedFrame, LayerUniforms)>;
+
+fn as_gpu_layers(frames: &LayerSet) -> Vec<GpuLayerFrame<'_>> {
+    frames.iter().map(|(key, f, u)| GpuLayerFrame {
+        key: key.as_str(), source_key: key.as_str(), pixels: f.rgba.as_slice(), width: f.width, height: f.height, uniforms: *u,
+    }).collect()
+}
+
+/// Decodes every layer that contributes at `at` and builds its uniforms.
+fn collect_layers(snap: &Snapshot, pool: &mut DecoderPool, at: f64, width: u32, height: u32, lenient: bool) -> Result<(LayerSet, usize), String> {
     let mut video: Vec<&Clip> = snap.clips.iter().filter(|c| c.track.is_video()).collect();
     video.sort_by(layer_order);
 
@@ -262,8 +367,5 @@ pub fn render_frame(snap: &Snapshot, pool: &mut DecoderPool, at: f64, width: u32
         }
     }
 
-    let layers: Vec<GpuLayerFrame> = frames.iter().map(|(key, f, u)| GpuLayerFrame {
-        key: key.as_str(), source_key: key.as_str(), pixels: f.rgba.as_slice(), width: f.width, height: f.height, uniforms: *u,
-    }).collect();
-    GpuPreviewRenderer::composite_rgba(&layers, width, height).map(|p| (p, skipped))
+    Ok((frames, skipped))
 }

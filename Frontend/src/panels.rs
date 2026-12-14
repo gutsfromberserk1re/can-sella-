@@ -638,7 +638,7 @@ impl Editor {
             let sr = Rect::from_min_size(c.at(18., 43.), vec2(c.w - 36., 1.));
             slider2(ui, &c.p, key, sr, &mut n, 0.5, Some(track), c.area);
             self.vals.insert(key, n);
-            field(&c.p, Rect::from_min_size(c.at(c.w - 74., 4.), vec2(58., 24.)), &format!("{}", (n * 200. - 100.).round() as i32));
+            field(&c.p, Rect::from_min_size(c.at(c.w - 74., 4.), vec2(58., 24.)), &if key.ends_with(".h") { format!("{}\u{00B0}", ((n - 0.5) * 360.).round() as i32) } else { format!("{}", (n * 200. - 100.).round() as i32) });
         }
         c.y += h;
     }
@@ -696,30 +696,39 @@ impl Editor {
                 let r = Rect::from_min_size(c.at(16. + col * (tw + gap), 4. + row * (th + gap)), vec2(tw, th));
                 if !c.seen(r) { continue; }
                 if let Some(res) = hit_in(ui, &*c, Id::new(("fx", i)), r, Sense::click()) {
-                    if res.clicked() { self.vals.insert("e.sel", i as f32); }
+                    if res.clicked() { self.vals.insert("e.sel", i as f32); self.vals.insert(compose::FX_ON[i], 1.); }
                 }
                 c.p.rect_filled(r, 8., white(10));
                 c.p.rect_stroke(r, 8., Stroke::new(if i == sel { 1.8 } else { 1. }, if i == sel { ACCENT } else { white(30) }), StrokeKind::Inside);
                 let (a, b) = thumb(i + 2);
                 grad_rrect(&c.p, Rect::from_min_size(r.min + vec2(4., 4.), vec2(tw - 8., th - 28.)), 5., a, b);
                 c.p.text(r.left_bottom() + vec2(8., -11.), Align2::LEFT_CENTER, name, sans(11.5), INK);
+                if self.v(compose::FX_ON[i], 0.) > 0.5 { c.p.circle_filled(r.right_top() + vec2(-10., 10.), 4., ACCENT); }
             }
             c.y += 4. + 4. * (th + gap);
         }
         if self.section(ui, c, 11, "Applied", 0) {
             let sel = (self.v("e.sel", 0.) as usize).min(EFFECTS.len() - 1);
+            let on = self.v(compose::FX_ON[sel], 0.) > 0.5;
             let h = 40.;
             if c.seen(c.row(h)) {
                 let r = Rect::from_min_size(c.at(16., 5.), vec2(c.w - 32., 30.));
                 c.p.rect_filled(r, 7., white(12));
                 c.p.rect_stroke(r, 7., Stroke::new(1., white(30)), StrokeKind::Inside);
-                eye(&c.p, r.left_center() + vec2(18., 0.), INK);
-                c.p.text(r.left_center() + vec2(38., 0.), Align2::LEFT_CENTER, EFFECTS[sel], sans(12.), INK);
+                eye(&c.p, r.left_center() + vec2(18., 0.), if on { INK } else { dim() });
+                c.p.text(r.left_center() + vec2(38., 0.), Align2::LEFT_CENTER, if on { EFFECTS[sel].to_string() } else { format!("{} (off)", EFFECTS[sel]) }, sans(12.), if on { INK } else { dim() });
                 c.p.text(r.right_center() - vec2(14., 0.), Align2::CENTER_CENTER, "\u{00D7}", sans(16.), dim());
+                // eye toggles the effect, the cross removes it
+                if let Some(res) = hit_in(ui, &*c, Id::new(("fxeye", sel)), Rect::from_center_size(r.left_center() + vec2(18., 0.), vec2(26., 26.)), Sense::click()) {
+                    if res.clicked() { self.vals.insert(compose::FX_ON[sel], if on { 0. } else { 1. }); }
+                }
+                if let Some(res) = hit_in(ui, &*c, Id::new(("fxdel", sel)), Rect::from_center_size(r.right_center() - vec2(14., 0.), vec2(26., 26.)), Sense::click()) {
+                    if res.clicked() { self.vals.insert(compose::FX_ON[sel], 0.); }
+                }
             }
             c.y += h;
-            self.srow(ui, c, "e.amount", "Amount", 0., 100., 40., 0, " %", None, None);
-            self.srow(ui, c, "e.radius", "Radius", 0., 50., 12., 0, " px", None, None);
+            self.srow(ui, c, compose::FX_AMOUNT[sel], "Amount", 0., 100., 40., 0, " %", None, None);
+            self.srow(ui, c, compose::FX_RADIUS[sel], "Radius", 0., 50., 12., 0, " px", None, None);
         }
         c.y += 10.;
     }

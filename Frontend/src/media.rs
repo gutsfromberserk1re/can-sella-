@@ -16,6 +16,12 @@ pub struct Media {
     pub waveform: Option<Vec<f32>>,
 }
 
+/// A composited preview frame: CPU pixels (readback), or a native GL texture shared with the UI.
+pub enum Frame {
+    Pixels(u32, u32, Vec<u8>),
+    Shared(crate::gpu::SharedGlPreviewFrame),
+}
+
 /// Compose: timeline snapshot, timeline seconds, output size.
 pub enum Job {
     Thumb(String),
@@ -28,12 +34,15 @@ pub enum Done {
     Thumb(String, Result<DecodedFrame, String>),
     Filmstrip(String, Vec<(f64, DecodedFrame)>),
     Waveform(String, Vec<f32>),
-    Composed(Result<(u32, u32, Vec<u8>), String>),
+    Composed(Result<Frame, String>),
 }
 
-/// Preview canvas (16:9). Export renders the same layout at 1920x1080.
-pub const PREVIEW_W: u32 = 960;
-pub const PREVIEW_H: u32 = 540;
+/// Playback resolution (lines) and frame rate choices, as in Stella's preview dropdowns.
+pub const PREVIEW_RES: [u32; 4] = [240, 480, 720, 1080];
+pub const PREVIEW_FPS: [u32; 3] = [24, 30, 60];
+
+/// 16:9 preview canvas for a resolution (even width so the encoder-style math stays exact).
+pub fn preview_size(res: u32) -> (u32, u32) { ((res * 16 / 9) & !1, res) }
 
 pub fn is_still(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
@@ -213,15 +222,30 @@ pub fn worker(ctx: egui::Context) -> (Sender<Job>, Receiver<Done>) {
                     Done::Filmstrip(path, strip)
                 }
                 Job::Waveform(path) => Done::Waveform(path.clone(), extract_waveform(&path)),
-                Job::Compose(snap, at, w, h) => Done::Composed(
-                    crate::compose::render_frame(&snap, &mut pool, at, w, h, false).map(|(pixels, _)| (w, h, pixels)),
-                ),
+                Job::Compose(snap, at, w, h) => Done::Composed(compose_preview(&snap, &mut pool, at, w, h)),
             };
             if out.send(done).is_err() { break; }
             ctx.request_repaint();
         }
     });
     (tx, rx)
+}
+
+/// Zero-copy GL texture when the WGL share group formed; otherwise (or on any error) the same
+/// compositor with CPU readback.
+fn compose_preview(snap: &crate::compose::Snapshot, pool: &mut DecoderPool, at: f64, w: u32, h: u32) -> Result<Frame, String> {
+    use crate::gpu::GpuPreviewRenderer;
+    if GpuPreviewRenderer::shared_gl_available() {
+        match crate::compose::render_frame_shared(snap, pool, at, w, h) {
+            Ok(frame) => return Ok(Frame::Shared(frame)),
+            Err(e) => {
+                crate::gpu::report_shared_gl_fallback(&format!("Stella shared preview failed ({e}); using readback"));
+                GpuPreviewRenderer::disable_shared_gl();
+                crate::shared_preview::restore_host_gl();
+            }
+        }
+    }
+    crate::compose::render_frame(snap, pool, at, w, h, false).map(|(pixels, _)| Frame::Pixels(w, h, pixels))
 }
 
 fn texture(ctx: &egui::Context, name: &str, f: &DecodedFrame) -> egui::TextureHandle {
@@ -318,11 +342,13 @@ impl Editor {
             duration: m.duration, label: m.name.clone(), linked_clip_id: None, extra: Default::default(),
         };
         clip.extra.insert("path".into(), m.path.clone().into());
+        clip.extra.insert("sourceDuration".into(), m.duration.into());
         if let Err(e) = self.timeline.add_clip(clip) { self.status = format!("{e:?}"); }
     }
 
     /// Collects finished renders and asks for the frame under the playhead.
-    pub fn pump(&mut self, ctx: &egui::Context) {
+    pub fn pump(&mut self, ctx: &egui::Context, gl: Option<&eframe::glow::Context>) {
+        if let Some(gl) = gl { self.shared.after_draw(gl); }
         while let Some(done) = self.done.as_ref().and_then(|r| r.try_recv().ok()) {
             match done {
                 Done::Thumb(path, Ok(f)) => {
@@ -340,22 +366,37 @@ impl Editor {
                         m.waveform = Some(peaks);
                     }
                 }
-                Done::Composed(Ok((w, h, pixels))) => {
+                Done::Composed(Ok(Frame::Pixels(w, h, pixels))) => {
                     let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &pixels);
+                    self.shared.clear();
                     self.preview = Some(ctx.load_texture("preview", img, egui::TextureOptions::LINEAR));
                     self.busy = false;
+                }
+                Done::Composed(Ok(Frame::Shared(frame))) => {
+                    self.busy = false;
+                    match gl {
+                        Some(gl) if self.shared.show(gl, frame) => self.preview = None,
+                        _ => {
+                            // Could not take the texture: give it back and re-render through readback.
+                            if gl.is_some() { crate::shared_preview::Shared::discard(frame); }
+                            crate::gpu::GpuPreviewRenderer::disable_shared_gl();
+                            self.shown = None;
+                        }
+                    }
                 }
                 Done::Composed(Err(e)) => { self.status = e; self.busy = false; }
                 Done::Thumb(_, Err(e)) => { if e != "Audio" { self.status = e; } }
             }
         }
-        let t = (self.head as f64 * 30.).floor() / 30.;
+        let fps = self.preview_fps.max(1) as f64;
+        let t = (self.head as f64 * fps + 1e-4).floor() / fps;
         let snap = std::sync::Arc::new(self.snapshot());
-        if !crate::compose::has_picture(&snap, t) { self.preview = None; self.shown = None; return; }
-        // one request in flight; the newest position/edit is picked up when it returns
-        let key = ((t * 30.).round() as i64, snap.sig);
+        if !crate::compose::has_picture(&snap, t) { self.preview = None; self.shared.clear(); self.shown = None; return; }
+        // one request in flight; the newest position/edit/resolution is picked up when it returns
+        let key = ((t * fps).round() as i64, snap.sig ^ (self.preview_res as u64) << 40 ^ (self.preview_fps as u64) << 52);
         if !self.busy && self.shown != Some(key) {
-            if let Some(w) = &self.jobs { self.busy = w.send(Job::Compose(snap, t, PREVIEW_W, PREVIEW_H)).is_ok(); }
+            let (w, h) = preview_size(self.preview_res);
+            if let Some(worker) = &self.jobs { self.busy = worker.send(Job::Compose(snap, t, w, h)).is_ok(); }
             self.shown = Some(key);
         }
     }

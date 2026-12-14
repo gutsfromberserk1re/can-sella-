@@ -19,3 +19,10 @@ What changed in the app
 - Transitions: select a clip, press `T` to cycle its outgoing transition (crossfade, wipe, iris, slide, dip, zoom, spin, blur, checker, push, flash), `Shift+T` to remove. The next clip must start where this one ends.
 
 Not ported (yet): WGL zero-copy presentation, speed ramps, adjustment layers, masks, text, effects UI. The shader already supports effects, masks and blend modes; only the inspector wiring is missing.
+
+## Stella engine in the Candela frontend (second pass, untested build)
+- `src/gpu/renderer.rs` is Stella's full compositor incl. the WGL shared-texture path; `src/shared_preview.rs` presents it zero-copy through eframe's GL context (readback fallback). Needs the patched wgpu-hal: CI runs `Backend/scripts/prepare-wgpu-gl-share.ps1`, which writes the root `.cargo/config.toml`.
+- Preview: 240/480/720/1080p and 24/30/60 fps dropdowns.
+- Colour wheels, Tint, HSL (9 bands) and the 8 effect tiles now write Stella's `props.colors.*` / `props.effects.*`. Not connected (no shader support): Curves, Levels, LUT, wheel luma, Sound, Text. "Glitch" = scanlines + sine waves.
+- Timeline: V1-V6 / A1-A6 lanes, Stella snapping (N toggles), and move/trim/split/delete go through timeline-core (`move_clip`, `trim_clip`, `split_clip`, `delete_clip`). Clips use `sourceOffset` like Stella.
+- Not ported: speed ramps, transcription, export panel, perf overlay, magnet UI.

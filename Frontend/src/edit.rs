@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::process::Stdio;
 use pluto_timeline_core::Clip;
+use std::collections::HashMap;
 use serde_json::json;
 use crate::compose::{self, Snapshot};
 
 /// Inspector values stored per clip (the inspector itself shows the selected clip's).
-const LOOK: [&str; 15] = ["t.scale", "t.rot", "t.op", "t.x", "t.y", "c.exp", "c.con", "c.bri", "c.hi", "c.blk", "c.sh", "c.temp", "c.tint", "c.sat", "c.vib"];
 /// Keyframe tracks stored per clip.
 const KEYS: [&str; 7] = ["kf.x", "kf.y", "kf.scale", "kf.rot", "kf.op", "kf.crop", "kf.distort"];
 
@@ -17,19 +17,34 @@ pub type KeyData = HashMap<&'static str, (Vec<(f32, f32)>, usize)>;
 
 pub enum ExportMsg { Progress(String), Done(String) }
 
-pub fn offset(c: &Clip) -> f64 { c.extra.get("offset").and_then(|v| v.as_f64()).unwrap_or(0.) }
+/// Source in-point of a clip, in timeline-core's `sourceOffset` key (older "offset" is still read).
+pub fn offset(c: &Clip) -> f64 { c.extra.get("sourceOffset").or_else(|| c.extra.get("offset")).and_then(|v| v.as_f64()).unwrap_or(0.) }
+
+/// A clip drag in progress. The clips are moved on screen while dragging; the edit itself is
+/// handed to timeline-core (move_clip / trim_clip, Stella's rules) when the mouse is released.
+pub struct DragState {
+    pub id: String,
+    pub part: i8,            // -1 left edge, 0 body, 1 right edge
+    pub orig: Vec<Clip>,     // the clip and its linked partner as they were before the drag
+    pub acc: f64,            // pointer travel in seconds
+    pub raw_start: f64,      // unsnapped desired start (what core receives)
+    pub start: f64,
+    pub end: f64,
+    pub track: pluto_timeline_core::TrackId,
+    pub snapped: bool,
+}
 
 impl Editor {
     /// The inspector shows the selected clip's values; swap them when the selection changes.
     pub fn sync_look(&mut self) {
         if self.active == self.selected { return; }
         if let Some(old) = self.active.take() {
-            let saved = LOOK.iter().filter_map(|k| Some((*k, *self.vals.get(k)?))).collect();
+            let saved = compose::look_keys().into_iter().filter_map(|k| Some((k, *self.vals.get(k)?))).collect();
             self.looks.insert(old.clone(), saved);
             let keys = self.take_keys();
             self.clip_keys.insert(old, keys);
         }
-        for k in LOOK { self.vals.remove(k); }
+        for k in compose::look_keys() { self.vals.remove(k); }
         self.take_keys();
         if let Some(id) = self.selected.clone() {
             if let Some(saved) = self.looks.get(&id) { self.vals.extend(saved.iter().map(|(k, v)| (*k, *v))); }
@@ -131,85 +146,164 @@ impl Editor {
     }
 
     pub fn split(&mut self, id: &str, at: f64) {
+        self.sync_look();
         let partner = self.timeline.clips.iter().find(|c| c.id == id).and_then(|c| c.linked_clip_id.clone());
-        let new_main = self.split_one(id, at);
-        if let Some(pid) = partner {
-            let new_partner = self.split_one(&pid, at);
-            if let (Some(a), Some(b)) = (new_main, new_partner) {
-                for c in &mut self.timeline.clips {
-                    if c.id == a { c.linked_clip_id = Some(b.clone()); }
-                    else if c.id == b { c.linked_clip_id = Some(a.clone()); }
+        self.next_id += 1;
+        let right_id = format!("clip{}", self.next_id);
+        match self.timeline.split_clip(id, at, right_id.clone()) {
+            Ok(_) => {
+                self.copy_look(id, &right_id);
+                if let Some(p) = &partner { self.copy_look(p, &format!("{right_id}-linked")); }
+                // the first half no longer carries the outgoing transition
+                for cid in std::iter::once(id.to_owned()).chain(partner) {
+                    if let Some(c) = self.timeline.clips.iter_mut().find(|c| c.id == cid) { c.extra.remove("transitionOut"); }
+                }
+                self.shown = None;
+            }
+            Err(e) => self.status = format!("Cannot split there: {e:?}"),
+        }
+    }
+
+    /// Gives `dst` the inspector values and keyframes of `src`.
+    fn copy_look(&mut self, src: &str, dst: &str) {
+        let live = self.active.as_deref() == Some(src);
+        let saved: HashMap<&'static str, f32> = if live {
+            compose::look_keys().into_iter().filter_map(|k| Some((k, *self.vals.get(k)?))).collect()
+        } else { self.looks.get(src).cloned().unwrap_or_default() };
+        self.looks.insert(dst.to_owned(), saved);
+        let keys: KeyData = if live {
+            KEYS.iter().filter_map(|k| Some((*k, (self.keys.get(k)?.clone(), *self.preset_of.get(k).unwrap_or(&0))))).collect()
+        } else { self.clip_keys.get(src).cloned().unwrap_or_default() };
+        self.clip_keys.insert(dst.to_owned(), keys);
+    }
+
+    pub fn delete_selected(&mut self) {
+        let Some(id) = self.selected.take() else { return };
+        match self.timeline.delete_clip(&id) {
+            Ok(removed) => {
+                for c in removed { self.looks.remove(&c.id); self.clip_keys.remove(&c.id); }
+                self.active = None;
+                self.shown = None;
+            }
+            Err(e) => self.status = format!("Cannot delete: {e:?}"),
+        }
+    }
+
+    // ---- dragging ---------------------------------------------------------------------
+
+    /// Snap threshold in seconds, zoom aware (Stella: 13 px, clamped to 0.18..0.75 s).
+    pub fn snap_threshold(&self) -> f64 { (13. / self.pps.max(1.) as f64).clamp(0.18, 0.75) }
+
+    pub fn begin_drag(&mut self, id: &str, part: i8) {
+        let Some(clip) = self.timeline.clips.iter().find(|c| c.id == id).cloned() else { return };
+        let mut orig = vec![clip.clone()];
+        if let Some(p) = clip.linked_clip_id.as_deref().and_then(|pid| self.timeline.clips.iter().find(|c| c.id == pid)) { orig.push(p.clone()); }
+        self.drag_state = Some(DragState {
+            id: id.to_owned(), part, acc: 0., raw_start: clip.start, start: clip.start, end: clip.end(), track: clip.track, orig, snapped: false,
+        });
+    }
+
+    /// Stella's TimelineSnapStart: pull the clip's start or end onto another lane's clip edge or the playhead.
+    fn snap_start(&self, start: f64, duration: f64, track: pluto_timeline_core::TrackId, moving: &[String]) -> (f64, bool) {
+        if !self.snap { return (start.max(0.), false); }
+        let threshold = self.snap_threshold();
+        let (mut best, mut snapped, mut hit) = (threshold, start.max(0.), false);
+        let mut points: Vec<f64> = vec![self.head as f64];
+        for c in &self.timeline.clips {
+            if moving.contains(&c.id) || c.track == track { continue; }
+            points.push(c.start);
+            points.push(c.end());
+        }
+        for p in points {
+            for value in [p, p - duration] {
+                let d = (value - start).abs();
+                if d < best { best = d; snapped = value.max(0.); hit = true; }
+            }
+        }
+        (snapped, hit)
+    }
+
+    /// Moves the dragged clip(s) on screen. `target` is the lane under the pointer (same media kind only).
+    pub fn update_drag(&mut self, dx: f64, target: Option<pluto_timeline_core::TrackId>) {
+        let Some(mut st) = self.drag_state.take() else { return };
+        st.acc += dx;
+        let main = st.orig[0].clone();
+        let hold_frame = media::is_still(main.extra.get("path").and_then(|v| v.as_str()).unwrap_or_default());
+        let (o_start, o_end, o_off) = (main.start, main.end(), offset(&main));
+        let moving: Vec<String> = st.orig.iter().map(|c| c.id.clone()).collect();
+        let group = main.extra.get("groupId").and_then(|v| v.as_str()).map(str::to_owned);
+        let others = |s: &Self| -> Vec<(f64, f64)> {
+            s.timeline.clips.iter()
+                .filter(|c| !moving.contains(&c.id) && c.track == main.track)
+                .filter(|c| group.is_none() || c.extra.get("groupId").and_then(|v| v.as_str()) != group.as_deref())
+                .map(|c| (c.start, c.end())).collect()
+        };
+        match st.part {
+            -1 => {
+                let mut min_start = if hold_frame { 0. } else { (o_start - o_off).max(0.) };
+                for (_, end) in others(self) { if end <= o_start + 0.001 && end > min_start { min_start = end; } }
+                st.start = (o_start + st.acc).clamp(min_start, o_end - 0.05);
+                st.end = o_end;
+            }
+            1 => {
+                let source = self.source_duration(&main);
+                let mut max_end = if hold_frame { 1.0e9 } else if source > 0. { o_start + (source - o_off).max(0.) } else { o_end + 3600. };
+                for (start, _) in others(self) { if start >= o_end - 0.001 && start < max_end { max_end = start; } }
+                st.start = o_start;
+                st.end = (o_end + st.acc).clamp(o_start + 0.05, max_end.max(o_start + 0.05));
+            }
+            _ => {
+                st.raw_start = (o_start + st.acc).max(0.);
+                if let Some(t) = target.filter(|t| t.is_video() == main.track.is_video()) { st.track = t; }
+                let (s, hit) = self.snap_start(st.raw_start, main.duration, st.track, &moving);
+                st.start = s; st.end = s + main.duration; st.snapped = hit;
+            }
+        }
+        // live preview of the pending edit
+        for o in &st.orig {
+            if let Some(c) = self.timeline.clips.iter_mut().find(|c| c.id == o.id) {
+                match st.part {
+                    0 => { c.start = (o.start + (st.start - main.start)).max(0.); if o.id == main.id { c.track = st.track; } }
+                    -1 => {
+                        let d = st.start - main.start;
+                        c.start = o.start + d; c.duration = (o.duration - d).max(0.05);
+                        c.extra.insert("sourceOffset".into(), (offset(o) + d).max(0.).into());
+                    }
+                    _ => c.duration = (st.end - o.start).max(0.05),
                 }
             }
         }
-    }
-
-    fn split_one(&mut self, id: &str, at: f64) -> Option<String> {
-        let i = self.timeline.clips.iter().position(|c| c.id == id)?;
-        let mut right = self.timeline.clips[i].clone();
-        let left = at - right.start;
-        if left < 0.1 || right.duration - left < 0.1 { return None; }
-        self.next_id += 1;
-        right.id = format!("clip{}", self.next_id);
-        right.extra.insert("offset".into(), (offset(&right) + left).into());
-        right.start = at;
-        right.duration -= left;
-        self.timeline.clips[i].duration = left;
-        self.sync_look();
-        let saved = if self.active.as_deref() == Some(id) { Some(LOOK.iter().filter_map(|k| Some((*k, *self.vals.get(k)?))).collect()) } else { self.looks.get(id).cloned() };
-        if let Some(s) = saved { self.looks.insert(right.id.clone(), s); }
-        let keys = if self.active.as_deref() == Some(id) {
-            KEYS.iter().filter_map(|k| Some((*k, (self.keys.get(k)?.clone(), *self.preset_of.get(k).unwrap_or(&0))))).collect()
-        } else { self.clip_keys.get(id).cloned().unwrap_or_default() };
-        self.clip_keys.insert(right.id.clone(), keys);
-        let new_id = right.id.clone();
-        self.timeline.clips.push(right);
+        self.drag_state = Some(st);
         self.shown = None;
-        Some(new_id)
     }
 
-    /// Drag a clip (and its linked partner, if any). part: -1 left edge, 0 body, 1 right edge. `dt` is in seconds.
-    pub fn drag_clip(&mut self, id: &str, part: i8, dt: f64) {
-        let partner = self.timeline.clips.iter().find(|c| c.id == id).and_then(|c| c.linked_clip_id.clone());
-        self.drag_one(id, part, dt);
-        if let Some(pid) = partner { self.drag_one(&pid, part, dt); }
+    fn source_duration(&self, c: &Clip) -> f64 {
+        let path = c.extra.get("path").and_then(|v| v.as_str());
+        self.library.iter().find(|m| Some(m.path.as_str()) == path).map(|m| m.duration)
+            .or_else(|| c.extra.get("sourceDuration").and_then(|v| v.as_f64())).unwrap_or(0.)
     }
 
-    fn drag_one(&mut self, id: &str, part: i8, dt: f64) {
-        let source = self.timeline.clips.iter().find(|c| c.id == id)
-            .and_then(|c| self.library.iter().find(|m| Some(m.path.as_str()) == c.extra.get("path").and_then(|v| v.as_str())))
-            .map_or(f64::MAX, |m| m.duration);
-        let Some(c) = self.timeline.clips.iter_mut().find(|c| c.id == id) else { return };
-        match part {
-            -1 => {
-                let d = dt.max(-offset(c)).max(-c.start).min(c.duration - 0.1);
-                let off = offset(c) + d;
-                c.extra.insert("offset".into(), off.into());
-                c.start += d;
-                c.duration -= d;
-            }
-            1 => c.duration = (c.duration + dt).min(source - offset(c)).max(0.1),
-            _ => c.start = (c.start + dt).max(0.),
+    /// Mouse released: put the clips back and let timeline-core apply the edit (it enforces the rules).
+    pub fn finish_drag(&mut self) {
+        let Some(st) = self.drag_state.take() else { return };
+        let main = st.orig[0].clone();
+        for o in &st.orig {
+            if let Some(c) = self.timeline.clips.iter_mut().find(|c| c.id == o.id) { *c = o.clone(); }
         }
         self.shown = None;
-    }
-
-    /// After a drag, push the clip (and any linked partner) past anything it landed on on the same track.
-    pub fn settle(&mut self, id: &str) {
-        let partner = self.timeline.clips.iter().find(|c| c.id == id).and_then(|c| c.linked_clip_id.clone());
-        self.settle_one(id);
-        if let Some(pid) = partner { self.settle_one(&pid); }
-    }
-
-    fn settle_one(&mut self, id: &str) {
-        let Some(i) = self.timeline.clips.iter().position(|c| c.id == id) else { return };
-        let track = self.timeline.clips[i].track;
-        let mut others: Vec<(f64, f64)> = self.timeline.clips.iter()
-            .filter(|c| c.id != id && c.track == track)
-            .map(|c| (c.start, c.end())).collect();
-        others.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let c = &mut self.timeline.clips[i];
-        for (s, e) in others { if c.start < e - 0.001 && c.start + c.duration > s + 0.001 { c.start = e; } }
+        let result = match st.part {
+            0 => {
+                if (st.raw_start - main.start).abs() <= 0.0005 && st.track == main.track { return; }
+                let threshold = if self.snap { self.snap_threshold() } else { 0. };
+                self.timeline.move_clip(&st.id, st.raw_start, st.track, self.head as f64, threshold).map(|_| ())
+            }
+            _ => {
+                if (st.start - main.start).abs() <= 0.0005 && (st.end - main.end()).abs() <= 0.0005 { return; }
+                let source = Some(self.source_duration(&main)).filter(|d| *d > 0.);
+                self.timeline.trim_clip(&st.id, st.start, st.end, source).map(|_| ())
+            }
+        };
+        if let Err(e) = result { self.status = format!("Edit not allowed there: {e:?}"); }
     }
 
     /// Renders the whole timeline (gaps are black) to a 1080p30 MP4. Every frame goes
@@ -332,14 +426,8 @@ impl Editor {
         }
         if hit(Modifiers::SHIFT, Key::T) { self.cycle_transition(true); }
         else if hit(none, Key::T) { self.cycle_transition(false); }
-        if hit(none, Key::Delete) || hit(none, Key::Backspace) {
-            if let Some(id) = self.selected.take() {
-                let partner = self.timeline.clips.iter().find(|c| c.id == id).and_then(|c| c.linked_clip_id.clone());
-                let _ = self.timeline.delete_clip(&id);
-                if let Some(pid) = partner { let _ = self.timeline.delete_clip(&pid); }
-                self.shown = None;
-            }
-        }
+        if hit(none, Key::Delete) || hit(none, Key::Backspace) { self.delete_selected(); }
+        if hit(none, Key::N) { self.snap = !self.snap; self.status = if self.snap { "Snapping on".into() } else { "Snapping off".into() }; }
 
         if hit(none, Key::Equals) || hit(none, Key::Plus) { self.zoom = (self.zoom * 1.4).min(40.); }
         if hit(none, Key::Minus) { self.zoom = (self.zoom / 1.4).max(1.); }

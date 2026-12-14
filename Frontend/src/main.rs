@@ -6,12 +6,14 @@ mod media;
 mod edit;
 mod compose;
 mod gpu;
+mod shared_preview;
 #[allow(dead_code)]
 mod decoder;
 use std::collections::HashMap;
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontFamily, FontId, Id, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, ViewportCommand, pos2, vec2};
 
 // ---- look (acrylic glass ported from Echo) --------------------------------
+const BLUE_ACCENT: Color32 = Color32::from_rgb(120, 160, 255);
 const APP_NAME: &str = "Candela";
 const FROST: (u8, u8, u8, u8) = (0x3A, 0x40, 0x46, 0xA0); // acrylic tint + alpha
 const ACCENT: Color32 = Color32::from_rgb(74, 125, 230);
@@ -61,6 +63,13 @@ struct Editor {
     jobs: Option<std::sync::mpsc::Sender<media::Job>>,
     done: Option<std::sync::mpsc::Receiver<media::Done>>,
     preview: Option<egui::TextureHandle>,
+    shared: shared_preview::Shared, // zero-copy GL frame (Windows), shown instead of `preview`
+    preview_res: u32,  // playback resolution, lines
+    preview_fps: u32,
+    menu: u8,          // open preview dropdown: 0 none, 1 resolution, 2 fps
+    drag_state: Option<edit::DragState>,
+    snap: bool,        // snap clip edges to other lanes' edges and the playhead (N)
+    pps: f32,          // timeline pixels per second
     shown: Option<(i64, u64)>, // (frame, edit signature) last sent to the renderer
     busy: bool,
     status: String,
@@ -74,7 +83,7 @@ struct Editor {
 
 impl Default for Editor {
     fn default() -> Self {
-        Self { glass: false, tool: 0, tab: 0, media: 0, playing: false, head: 0., open: [true; 20], vals: HashMap::new(), keys: HashMap::new(), graph_sel: "", preset_of: HashMap::new(), scroll: [0.; 5], content_h: 0., library: Vec::new(), timeline: Default::default(), selected: None, next_id: 0, jobs: None, done: None, preview: None, shown: None, busy: false, status: String::new(), looks: HashMap::new(), active: None, exporting: None, clip_keys: HashMap::new(), pan: 0., zoom: 1. }
+        Self { glass: false, tool: 0, tab: 0, media: 0, playing: false, head: 0., open: [true; 20], vals: HashMap::new(), keys: HashMap::new(), graph_sel: "", preset_of: HashMap::new(), scroll: [0.; 5], content_h: 0., library: Vec::new(), timeline: Default::default(), selected: None, next_id: 0, jobs: None, done: None, preview: None, shared: Default::default(), preview_res: 720, preview_fps: 30, menu: 0, drag_state: None, snap: true, pps: 40., shown: None, busy: false, status: String::new(), looks: HashMap::new(), active: None, exporting: None, clip_keys: HashMap::new(), pan: 0., zoom: 1. }
     }
 }
 
@@ -191,7 +200,7 @@ fn tab_icon(p: &egui::Painter, i: usize, c: Pos2, col: Color32) {
 impl eframe::App for Editor {
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] { [0.; 4] }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let dt = ctx.input(|i| i.stable_dt.min(0.05));
         let area = ui.max_rect();
@@ -211,7 +220,8 @@ impl eframe::App for Editor {
         }
         self.shortcuts(&ctx);
         self.sync_look();
-        self.pump(&ctx);
+        let gl = frame.gl().cloned();
+        self.pump(&ctx, gl.as_deref());
         while let Some(msg) = self.exporting.as_ref().and_then(|r| r.try_recv().ok()) {
             match msg {
                 edit::ExportMsg::Progress(s) => self.status = s,
@@ -331,8 +341,12 @@ impl eframe::App for Editor {
         // the picture is composited on the GPU (see compose.rs); it already carries
         // transforms, colour, keyframes and transitions
         if let Some(tex) = &self.preview { media::fit(&paint.with_clip_rect(vp), tex, vp); }
+        else if let Some(f) = self.shared.current {
+            let k = (vp.width() / f.width as f32).min(vp.height() / f.height as f32);
+            self.shared.paint(&paint.with_clip_rect(vp), Rect::from_center_size(vp.center(), vec2(f.width as f32, f.height as f32) * k));
+        }
         let ty = pre.bottom() - 22.;
-        let tc = format!("00:{:02}:{:02}:{:02}", self.head as u32 / 60, self.head as u32 % 60, ((self.head.fract()) * 30.) as u32);
+        let tc = format!("00:{:02}:{:02}:{:02}", self.head as u32 / 60, self.head as u32 % 60, ((self.head.fract()) * self.preview_fps as f32) as u32);
         text(&paint, pos2(pre.left() + 14., ty), Align2::LEFT_CENTER, &tc, sans(12.), dim());
         let cxm = pre.center().x;
         for (dx, kind) in [(-46f32, 0), (46., 2)] {
@@ -360,6 +374,43 @@ impl eframe::App for Editor {
             let k = fc + vec2(7. * sx, 7. * sy);
             paint.line_segment([k, k - vec2(4. * sx, 0.)], Stroke::new(1.5, fcol));
             paint.line_segment([k, k - vec2(0., 4. * sy)], Stroke::new(1.5, fcol));
+        }
+
+        // playback resolution / frame rate (Stella's preview quality + fps dropdowns)
+        {
+            let chips: [(u8, String, f32); 2] = [(1, format!("{}p", self.preview_res), 58.), (2, format!("{} fps", self.preview_fps), 64.)];
+            let mut right = fc.x - 24.;
+            let mut picked: Option<(u8, usize)> = None;
+            for (kind, label, wd) in chips {
+                let chip = Rect::from_min_size(pos2(right - wd, ty - 12.), vec2(wd, 24.));
+                right = chip.left() - 6.;
+                let r = hit(ui, Id::new(("pvchip", kind)), chip);
+                let open = self.menu == kind;
+                paint.rect_filled(chip, 6., white(if open || r.hovered() { 34 } else { 18 }));
+                text(&paint, chip.center(), Align2::CENTER_CENTER, &label, sans(11.), Color32::WHITE);
+                if r.clicked() { self.menu = if open { 0 } else { kind }; }
+                if open {
+                    let n = if kind == 1 { media::PREVIEW_RES.len() } else { media::PREVIEW_FPS.len() };
+                    let menu = Rect::from_min_size(pos2(chip.left(), chip.top() - 6. - n as f32 * 26.), vec2(wd, n as f32 * 26.));
+                    card(&paint, menu);
+                    for i in 0..n {
+                        let row = Rect::from_min_size(menu.min + vec2(0., i as f32 * 26.), vec2(wd, 26.));
+                        let (name, current) = if kind == 1 { (format!("{}p", media::PREVIEW_RES[i]), media::PREVIEW_RES[i] == self.preview_res) }
+                                              else { (format!("{} fps", media::PREVIEW_FPS[i]), media::PREVIEW_FPS[i] == self.preview_fps) };
+                        let rr = hit(ui, Id::new(("pvopt", kind, i)), row);
+                        if rr.hovered() { paint.rect_filled(row.shrink(2.), 5., white(26)); }
+                        text(&paint, row.center(), Align2::CENTER_CENTER, &name, sans(11.), if current { BLUE_ACCENT } else { Color32::WHITE });
+                        if rr.clicked() { picked = Some((kind, i)); }
+                    }
+                }
+            }
+            if let Some((kind, i)) = picked {
+                if kind == 1 { self.preview_res = media::PREVIEW_RES[i]; } else { self.preview_fps = media::PREVIEW_FPS[i]; }
+                self.menu = 0;
+                self.shown = None;
+            } else if self.menu != 0 && ctx.input(|i| i.pointer.any_click()) && !ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| pre.contains(p) && p.y > pre.bottom() - 46. - 90.) {
+                self.menu = 0;
+            }
         }
 
         // ---- inspector (page depends on the selected tab)
@@ -423,16 +474,40 @@ impl eframe::App for Editor {
             if major && (pps * 5. * step as f32 > 56. || s % (10 * step) == 0) { text(&tp, pos2(x, ruler.top() + 12.), Align2::CENTER_CENTER, &format!("00:{:02}:{:02}", s / 60, s % 60), sans(11.), dim()); }
         }
         // tracks
-        let (v_y, v_h) = (body.top() + ruler_h + 6., 56.);
-        let (a_y, a_h) = (v_y + v_h + 8., 44.);
-        paint.rect_filled(Rect::from_min_size(pos2(body.left() + 1., v_y - 3.), vec2(body.width() - 2., v_h + 6.)), 0., white(7));
-        paint.rect_filled(Rect::from_min_size(pos2(body.left() + 1., a_y - 3.), vec2(body.width() - 2., a_h + 6.)), 0., white(7));
-        for (label, cy) in [("V1", v_y + v_h / 2.), ("A1", a_y + a_h / 2.)] {
+        // lanes: V1 plus every used video lane (highest on top), A1 plus every used audio lane,
+        // and one spare lane while a clip is being dragged so it can be dropped on a new row
+        use pluto_timeline_core::TrackId as T;
+        let dragging_kind = self.drag_state.as_ref().filter(|d| d.part == 0).map(|d| d.orig[0].track.is_video());
+        let used = |t: T| self.timeline.clips.iter().any(|c| c.track == t);
+        let vids = [T::V1, T::V2, T::V3, T::V4, T::V5, T::V6];
+        let auds = [T::A1, T::A2, T::A3, T::A4, T::A5, T::A6];
+        let top_used = |set: &[T; 6]| set.iter().rposition(|t| used(*t)).unwrap_or(0);
+        let mut vcount = top_used(&vids) + 1;
+        let mut acount = top_used(&auds) + 1;
+        if dragging_kind == Some(true) { vcount = (vcount + 1).min(6); }
+        if dragging_kind == Some(false) { acount = (acount + 1).min(6); }
+        let avail = (body.bottom() - (body.top() + ruler_h + 6.) - 14. - 8.).max(60.);
+        let want = vcount as f32 * 56. + acount as f32 * 44. + (vcount + acount) as f32 * 6.;
+        let k = (avail / want).min(1.);
+        let (vh, ah) = (56. * k, 44. * k);
+        let mut lanes: Vec<(T, f32, f32)> = Vec::new();
+        let mut yy = body.top() + ruler_h + 6.;
+        for i in (0..vcount).rev() { lanes.push((vids[i], yy, vh)); yy += vh + 6.; }
+        yy += 2.;
+        for i in 0..acount { lanes.push((auds[i], yy, ah)); yy += ah + 6.; }
+        self.pps = pps;
+        for (t, ly, lh) in &lanes {
+            paint.rect_filled(Rect::from_min_size(pos2(body.left() + 1., ly - 3.), vec2(body.width() - 2., lh + 6.)), 0., white(7));
+            let cy = ly + lh / 2.;
+            let label = format!("{}{}", if t.is_video() { "V" } else { "A" }, t.sort_index() % 6 + 1);
             paint.rect_stroke(Rect::from_center_size(pos2(body.left() + 26., cy), vec2(14., 11.)), 3., Stroke::new(1.4, dim()), StrokeKind::Inside);
-            text(&paint, pos2(body.left() + 46., cy), Align2::LEFT_CENTER, label, sans(11.), dim());
+            text(&paint, pos2(body.left() + 46., cy), Align2::LEFT_CENTER, &label, sans(11.), dim());
             lock(&paint, pos2(body.left() + 92., cy), dim());
         }
-        let mut drag: Option<(String, i8, f64)> = None;
+        let lane_y = |t: T| lanes.iter().find(|l| l.0 == t).map(|l| (l.1, l.2));
+        let lane_at = |y: f32, video: bool| lanes.iter().find(|l| l.0.is_video() == video && y >= l.1 - 3. && y <= l.1 + l.2 + 3.).map(|l| l.0);
+        let mut drag: Option<(String, f64, Option<T>)> = None;
+        let mut begin: Option<(String, i8)> = None;
         let mut dropped = None;
         let mut cut = None;
         let mut detach_id: Option<String> = None;
@@ -446,7 +521,7 @@ impl eframe::App for Editor {
         let clips_snap = self.timeline.clips.clone();
         for clip in &clips_snap {
             let is_video = clip.track.is_video();
-            let (cy, ch) = if is_video { (v_y, v_h) } else { (a_y, a_h) };
+            let Some((cy, ch)) = lane_y(clip.track) else { continue };
             let r = Rect::from_min_size(pos2(t0 + clip.start as f32 * pps, cy), vec2(clip.duration as f32 * pps, ch));
             let vis = r.intersect(area);
             if vis.width() <= 0. || vis.height() <= 0. { continue; }
@@ -598,8 +673,12 @@ impl eframe::App for Editor {
                 if hv.drag_started() {
                     let x = ctx.input(|i| i.pointer.press_origin()).map_or(r.center().x, |p| p.x);
                     ctx.data_mut(|d| d.insert_temp(key, part_at(x)));
+                    begin = Some((clip.id.clone(), part_at(x)));
                 }
-                if hv.dragged() { drag = Some((clip.id.clone(), ctx.data(|d| d.get_temp(key)).unwrap_or(0), (hv.drag_delta().x / pps) as f64)); }
+                if hv.dragged() {
+                    let under = hv.interact_pointer_pos().and_then(|p| lane_at(p.y, is_video));
+                    drag = Some((clip.id.clone(), (hv.drag_delta().x / pps) as f64, under));
+                }
                 if hv.drag_stopped() { dropped = Some(clip.id.clone()); }
             }
             if !orb_busy {
@@ -638,8 +717,9 @@ impl eframe::App for Editor {
             }
         }
         if let Some(t) = jump_head { self.head = t; }
-        if let Some((id, part, dt)) = drag { self.drag_clip(&id, part, dt); }
-        if let Some(id) = dropped { self.settle(&id); }
+        if let Some((id, part)) = begin { self.begin_drag(&id, part); }
+        if let Some((_, dt, under)) = drag { self.update_drag(dt, under); }
+        if dropped.is_some() { self.finish_drag(); }
         if let Some((id, at)) = cut { self.split(&id, at); }
         if let Some(id) = detach_id { self.detach_audio(&id); }
         if let Some(id) = separate_id { self.separate_audio(&id); }
@@ -755,6 +835,7 @@ fn main() -> eframe::Result {
     };
     eframe::run_native(APP_NAME, options, Box::new(|cc| {
         fonts(&cc.egui_ctx);
+        shared_preview::register_host_context();
         let (jobs, done) = media::worker(cc.egui_ctx.clone());
         Ok(Box::new(Editor { glass: blur(cc), jobs: Some(jobs), done: Some(done), ..Default::default() }))
     }))

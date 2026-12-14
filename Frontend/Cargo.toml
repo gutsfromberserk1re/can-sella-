@@ -17,15 +17,21 @@ serde_json = "1"
 # GPU compositor ported from Stella. Same release set as Stella (readback path only,
 # so the WGL-interop patch of wgpu-hal is not needed).
 wgpu = "=0.19.4"
+# WGL shared-texture preview: needs the patched wgpu-hal (Backend/scripts/prepare-wgpu-gl-share.ps1
+# writes the root .cargo/config.toml patch) and the matching glow release.
+wgpu-hal = { version = "=0.19.4", default-features = false }
 pollster = "0.3"
 bytemuck = { version = "1.15", features = ["derive"] }
 rfd = "0.15"
 
 [target.'cfg(windows)'.dependencies]
+glow = "=0.13.1"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_System_LibraryLoader",
+    "Win32_Graphics_OpenGL",
+    "Win32_Graphics_Gdi",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
