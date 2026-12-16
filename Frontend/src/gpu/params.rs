@@ -90,6 +90,8 @@ pub struct LayerUniforms {
     pub fx10: [f32; 4],  // grain_amount, grain_size_px, roughness, reserved
     pub fx11: [f32; 4],  // crt_amount, scan_spacing_px, curvature, tint_hue_degrees
     pub fx12: [f32; 4],  // halation_amount, blur_radius_px, highlight_threshold, warmth
+    pub levels: [f32; 4], // black, white (0..1), gamma, active
+    pub curves: [[f32; 4]; 36], // rgb, red, green, blue: 33 samples of each curve over x = 0..1 (nine vec4 per channel)
     pub mask0: [f32; 4], // clip alpha mask: enabled, point_count
     pub mask_points: [[f32; 4]; MASK_MAX_POINTS], // clip-local polygon vertices (xy)
     pub adjustment_mask0: [f32; 4], // effect-only mask: enabled, point_count
@@ -254,6 +256,43 @@ pub(crate) fn resolve_keyframed_props(props: &Value, keyframes: &Value, time: f6
     resolved
 }
 
+/// Samples a monotone cubic (Fritsch-Carlson) through `points` at 33 evenly spaced x values.
+/// Fewer than two points give the identity curve.
+pub fn curve_samples(points: &[(f64, f64)]) -> [f32; 33] {
+    let mut pts: Vec<(f64, f64)> = points.iter().map(|&(x, y)| (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0))).collect();
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    pts.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-4);
+    let mut out = [0.0_f32; 33];
+    if pts.len() < 2 {
+        for (i, o) in out.iter_mut().enumerate() { *o = i as f32 / 32.0; }
+        return out;
+    }
+    let n = pts.len();
+    let d: Vec<f64> = (0..n - 1).map(|i| (pts[i + 1].1 - pts[i].1) / (pts[i + 1].0 - pts[i].0)).collect();
+    let mut m = vec![0.0_f64; n];
+    m[0] = d[0];
+    m[n - 1] = d[n - 2];
+    for i in 1..n - 1 { m[i] = if d[i - 1] * d[i] <= 0.0 { 0.0 } else { (d[i - 1] + d[i]) / 2.0 }; }
+    for i in 0..n - 1 {
+        if d[i].abs() < 1e-12 { m[i] = 0.0; m[i + 1] = 0.0; continue; }
+        let (a, b) = (m[i] / d[i], m[i + 1] / d[i]);
+        let s = a * a + b * b;
+        if s > 9.0 { let t = 3.0 / s.sqrt(); m[i] = t * a * d[i]; m[i + 1] = t * b * d[i]; }
+    }
+    for (k, o) in out.iter_mut().enumerate() {
+        let x = k as f64 / 32.0;
+        let seg = pts.windows(2).position(|w| x <= w[1].0).unwrap_or(n - 2);
+        let ((x0, y0), (x1, y1)) = (pts[seg], pts[seg + 1]);
+        let h = x1 - x0;
+        let t = ((x - x0) / h).clamp(0.0, 1.0);
+        let (t2, t3) = (t * t, t * t * t);
+        let y = (2.0 * t3 - 3.0 * t2 + 1.0) * y0 + (t3 - 2.0 * t2 + t) * h * m[seg]
+            + (-2.0 * t3 + 3.0 * t2) * y1 + (t3 - t2) * h * m[seg + 1];
+        *o = y.clamp(0.0, 1.0) as f32;
+    }
+    out
+}
+
 impl LayerUniforms {
     /// A layer that renders exactly like the old fit-and-blend shader.
     pub fn identity() -> Self {
@@ -284,6 +323,8 @@ impl LayerUniforms {
             fx10: [0.0; 4],
             fx11: [0.0; 4],
             fx12: [0.0; 4],
+            levels: [0.0, 1.0, 1.0, 0.0],
+            curves: [[0.0; 4]; 36],
             mask0: [0.0; 4],
             mask_points: [[0.0; 4]; MASK_MAX_POINTS],
             adjustment_mask0: [0.0; 4],
@@ -292,6 +333,7 @@ impl LayerUniforms {
         }
     }
 
+    #[cfg(test)]
     pub fn opacity(&self) -> f32 {
         self.geo0[3]
     }
@@ -309,12 +351,14 @@ impl LayerUniforms {
     /// Resolves transform keyframes before mapping the normal property tree to
     /// uniforms. Keyframe times are absolute timeline seconds and values use
     /// x, y, scaleW, scaleH, rotation (degrees), and opacity (percent).
+    #[cfg(test)]
     pub fn from_props_with_keyframes(props: &Value, time: f64, keyframes: &Value) -> Self {
         Self::from_props_with_keyframes_and_transition(props, time, keyframes, None)
     }
 
     /// Resolves keyframes and applies an incoming transition in the same GPU
     /// uniform update. This keeps transition playback on the native compositor.
+    #[cfg(test)]
     pub fn from_props_with_keyframes_and_transition(
         props: &Value,
         time: f64,
@@ -340,6 +384,7 @@ impl LayerUniforms {
     /// Builds uniforms for a clip affected by a masked adjustment layer. The
     /// normal clip grade is retained separately so pixels outside the adjustment
     /// polygon keep all of the clip's own colour/effect settings.
+    #[cfg(test)]
     pub fn from_props_with_keyframes_and_transitions_and_adjustment_mask(
         props: &Value,
         base_props: &Value,
@@ -366,6 +411,7 @@ impl LayerUniforms {
         uniforms
     }
 
+    #[cfg(test)]
     fn grade_params(&self) -> GradeParams {
         GradeParams {
             light: self.light,
@@ -563,6 +609,9 @@ impl LayerUniforms {
         }
         for (key, band) in [("shadows", 0usize), ("tint", 3usize), ("highlights", 6usize)] {
             if let Some(wheel) = colors["grading"][key].as_object() {
+                // Luma lifts or lowers the band itself, equally in R, G and B.
+                let luma = wheel.get("luma").and_then(Value::as_f64).unwrap_or(0.0) / 100.0 * 0.3;
+                if luma.abs() > 1e-6 { for channel in 0..3 { balance[band + channel] += luma; } }
                 let amount = wheel.get("amount").and_then(Value::as_f64).unwrap_or(0.0) / 100.0 * 0.3;
                 let angle = wheel.get("hue").and_then(Value::as_f64).unwrap_or(0.0).to_radians();
                 if amount.abs() > 0.001 {
@@ -604,13 +653,13 @@ impl LayerUniforms {
         // ----------------------------------------------------------------- blur
         let mut blur_mode = 0.0_f64;
         let mut blur_value = 0.0_f64;
-        let blur_angle = 0.0_f64;
+        let mut blur_angle = 0.0_f64;
         if on(effects, "blur") {
             let b = &effects["blur"];
             let amount = n(b, "amount", 0.0).clamp(0.0, 100.0);
             let mode = b["mode"].as_str().unwrap_or("gaussian");
             match mode {
-                "motion" => { blur_mode = 2.0; blur_value = amount * 0.12; }
+                "motion" => { blur_mode = 2.0; blur_value = amount * 0.12; blur_angle = n(b, "angle", 0.0).to_radians(); }
                 "zoom" => { blur_mode = 3.0; blur_value = amount / 100.0 * 0.12; }
                 _ => { blur_mode = 1.0; blur_value = (amount * 0.08).max(0.1); }
             }
@@ -783,6 +832,29 @@ impl LayerUniforms {
             .chain(u.bal_m[..3].iter())
             .chain(u.bal_h[..3].iter())
             .any(|value| value.abs() > EPSILON);
+        // Levels (black / white point and gamma) and per-channel curves.
+        let levels = &colors["levels"];
+        if levels.is_object() {
+            let black = (n(levels, "black", 0.0) / 255.0).clamp(0.0, 0.98);
+            let white = (n(levels, "white", 255.0) / 255.0).clamp(black + 0.004, 1.0);
+            u.levels = [black as f32, white as f32, n(levels, "gamma", 1.0).clamp(0.1, 3.0) as f32, 1.0];
+        }
+        let mut curves_active = false;
+        let curve_json = &colors["curves"];
+        if curve_json.is_object() {
+            for (channel, name) in ["master", "red", "green", "blue"].iter().enumerate() {
+                let samples = match curve_json[*name].as_array() {
+                    Some(points) => {
+                        let pts: Vec<(f64, f64)> = points.iter().filter_map(|p| Some((p.get(0)?.as_f64()?, p.get(1)?.as_f64()?))).collect();
+                        curves_active |= pts.len() >= 2;
+                        curve_samples(&pts)
+                    }
+                    None => curve_samples(&[]),
+                };
+                for (k, value) in samples.iter().enumerate() { u.curves[channel * 9 + k / 4][k % 4] = *value; }
+            }
+        }
+        u.fx3[2] = if curves_active { 1.0 } else { 0.0 };
         u.fx5[0] = if hsl_active { 1.0 } else { 0.0 };
         u.fx5[1] = if basic_grade_active { 1.0 } else { 0.0 };
         u.fx3[1] = if balance_active { 1.0 } else { 0.0 };

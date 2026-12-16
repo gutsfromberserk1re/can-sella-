@@ -14,6 +14,8 @@ pub struct Media {
     pub thumb: Option<egui::TextureHandle>,
     pub thumbs: Vec<(f64, egui::TextureHandle)>,
     pub waveform: Option<Vec<f32>>,
+    /// The file has a sound track.
+    pub has_audio: bool,
 }
 
 /// A composited preview frame: CPU pixels (readback), or a native GL texture shared with the UI.
@@ -28,6 +30,10 @@ pub enum Job {
     Filmstrip(String, f64),
     Waveform(String),
     Compose(std::sync::Arc<crate::compose::Snapshot>, f64, u32, u32),
+    /// Render the Effects tab's sample pictures.
+    FxThumbs,
+    /// Analyse the picture of clip (id, path, source time) for the Auto buttons.
+    Analyze(String, String, f64, crate::auto::Which),
 }
 
 pub enum Done {
@@ -35,6 +41,8 @@ pub enum Done {
     Filmstrip(String, Vec<(f64, DecodedFrame)>),
     Waveform(String, Vec<f32>),
     Composed(Result<Frame, String>),
+    FxThumbs(Vec<(&'static str, u32, u32, Vec<u8>)>),
+    Analysis(String, crate::auto::Which, Result<Vec<(&'static str, f32)>, String>),
 }
 
 /// Playback resolution (lines) and frame rate choices, as in Stella's preview dropdowns.
@@ -80,7 +88,7 @@ fn extract_waveform(path: &str) -> Vec<f32> {
 
         let fmt = frame.format();
         let planes = frame.planes();
-        let mut amp_at = |s: usize| -> f32 {
+        let amp_at = |s: usize| -> f32 {
             let mut peak = 0.0f32;
             match fmt {
                 Sample::F32(Type::Planar) => {
@@ -223,6 +231,11 @@ pub fn worker(ctx: egui::Context) -> (Sender<Job>, Receiver<Done>) {
                 }
                 Job::Waveform(path) => Done::Waveform(path.clone(), extract_waveform(&path)),
                 Job::Compose(snap, at, w, h) => Done::Composed(compose_preview(&snap, &mut pool, at, w, h)),
+                Job::FxThumbs => Done::FxThumbs(crate::fxtab::render_thumbs()),
+                Job::Analyze(id, path, t, which) => {
+                    let frame = if is_still(&path) { pool.still_frame(&path, 480) } else { pool.frame_at("analyze", &path, t, 480, false) };
+                    Done::Analysis(id, which, frame.map(|f| crate::auto::analyse(&f.rgba, which)))
+                }
             };
             if out.send(done).is_err() { break; }
             ctx.request_repaint();
@@ -294,13 +307,15 @@ pub fn draw_waveform(p: &egui::Painter, r: Rect, peaks: &[f32], offset: f64, dur
         let x = r.left() + (b as f32 + 0.5) * step;
         if centered {
             let hh = (amp * r.height() * 0.44).max(1.);
-            p.line_segment([pos2(x, r.center().y - hh), pos2(x, r.center().y + hh)], Stroke::new(1.5, col));
+            p.line_segment([pos2(x, r.center().y - hh), pos2(x, r.center().y + hh)], Stroke::new(1.5_f32, col));
         } else {
             let h = (amp * r.height() * 0.88).max(1.);
-            p.line_segment([pos2(x, r.bottom() - 1.), pos2(x, r.bottom() - 1. - h)], Stroke::new(1.5, col));
+            p.line_segment([pos2(x, r.bottom() - 1.), pos2(x, r.bottom() - 1. - h)], Stroke::new(1.5_f32, col));
         }
     }
 }
+
+pub const MEDIA_EXTENSIONS: &[&str] = &["mp4", "mov", "mkv", "webm", "avi", "mp3", "wav", "aac", "m4a", "ogg", "flac", "png", "jpg", "jpeg", "bmp", "tga", "webp"];
 
 impl Editor {
     /// Timeline length shown in seconds (at least 30).
@@ -310,15 +325,26 @@ impl Editor {
 
     pub fn import(&mut self) {
         let Some(files) = rfd::FileDialog::new()
-            .add_filter("Media", &["mp4", "mov", "mkv", "webm", "avi", "mp3", "wav", "aac", "m4a", "ogg", "flac", "png", "jpg", "jpeg", "bmp", "tga", "webp"])
+            .add_filter("Media", MEDIA_EXTENSIONS)
             .pick_files() else { return };
+        self.import_paths(files);
+    }
+
+    /// Adds files to the library (from the dialog, a drop on the window or the command line).
+    pub fn import_paths(&mut self, files: Vec<std::path::PathBuf>) {
         for file in files {
             let path = file.to_string_lossy().into_owned();
+            let supported = file.extension().and_then(|e| e.to_str()).is_some_and(|e| MEDIA_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()));
+            if !supported { self.status = format!("{path} is not a media file Stella can open"); continue; }
             if self.library.iter().any(|m| m.path == path) { continue; }
+            let mut has_audio = is_audio(&path);
             let duration = if is_still(&path) { 5. } else {
                 ffmpeg_next::init().ok();
                 match ffmpeg_next::format::input(&path) {
-                    Ok(i) if i.duration() > 0 => i.duration() as f64 / 1_000_000.,
+                    Ok(i) if i.duration() > 0 => {
+                        has_audio = has_audio || i.streams().best(ffmpeg_next::media::Type::Audio).is_some();
+                        i.duration() as f64 / 1_000_000.
+                    }
                     _ => { self.status = format!("Could not read {path}"); continue; }
                 }
             };
@@ -328,15 +354,16 @@ impl Editor {
                 if !is_still(&path) && !is_audio(&path) { w.send(Job::Filmstrip(path.clone(), duration)).ok(); }
                 if !is_still(&path) { w.send(Job::Waveform(path.clone())).ok(); }
             }
-            self.library.push(Media { path, name, duration, thumb: None, thumbs: Vec::new(), waveform: None });
+            self.library.push(Media { path, name, duration, thumb: None, thumbs: Vec::new(), waveform: None, has_audio });
         }
     }
 
     /// Appends a library item to the end of V1 (or A1 for audio-only files).
     pub fn add_to_timeline(&mut self, i: usize) {
         let Some(m) = self.library.get(i) else { return };
-        self.next_id += 1;
         let track = if is_audio(&m.path) { TrackId::A1 } else { TrackId::V1 };
+        if self.lane_locked[track.sort_index().min(11)] { self.status = "That track is locked".into(); return; }
+        self.next_id += 1;
         let mut clip = Clip {
             id: format!("clip{}", self.next_id), track, start: self.end_of_clips() as f64,
             duration: m.duration, label: m.name.clone(), linked_clip_id: None, extra: Default::default(),
@@ -344,6 +371,15 @@ impl Editor {
         clip.extra.insert("path".into(), m.path.clone().into());
         clip.extra.insert("sourceDuration".into(), m.duration.into());
         if let Err(e) = self.timeline.add_clip(clip) { self.status = format!("{e:?}"); }
+    }
+
+    /// Starts the analysis behind an "Auto" button, if one was pressed.
+    fn start_auto(&mut self) {
+        let which = match std::mem::take(&mut self.auto_pending) { 1 => crate::auto::Which::Light, 2 => crate::auto::Which::Color, _ => return };
+        let Some(c) = self.selected.as_ref().and_then(|id| self.timeline.clips.iter().find(|c| &c.id == id)) else { return };
+        let Some(path) = c.extra.get("path").and_then(|v| v.as_str()).filter(|p| !p.is_empty()) else { self.status = "Auto needs a picture clip".into(); return };
+        let t = crate::edit::offset(c) + (self.head as f64 - c.start).clamp(0., c.duration);
+        if let Some(w) = &self.jobs { w.send(Job::Analyze(c.id.clone(), path.to_owned(), t, which)).ok(); self.status = "Analysing\u{2026}".into(); }
     }
 
     /// Collects finished renders and asks for the frame under the playhead.
@@ -385,12 +421,30 @@ impl Editor {
                     }
                 }
                 Done::Composed(Err(e)) => { self.status = e; self.busy = false; }
+                Done::FxThumbs(list) => {
+                    for (id, w, h, px) in list {
+                        let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px);
+                        self.fx_thumbs.insert(id, ctx.load_texture(format!("fx-{id}"), img, egui::TextureOptions::LINEAR));
+                    }
+                }
+                Done::Analysis(id, which, result) => match result {
+                    Ok(values) if values.is_empty() => self.status = "Nothing to analyse in this picture".into(),
+                    Ok(values) => {
+                        if self.selected.as_deref() == Some(id.as_str()) {
+                            for (k, v) in values { self.vals.insert(k, v); }
+                            self.shown = None;
+                            self.status = match which { crate::auto::Which::Light => "Light adjusted".into(), crate::auto::Which::Color => "White balance adjusted".into() };
+                        }
+                    }
+                    Err(e) => self.status = format!("Auto failed: {e}"),
+                },
                 Done::Thumb(_, Err(e)) => { if e != "Audio" { self.status = e; } }
             }
         }
         let fps = self.preview_fps.max(1) as f64;
         let t = (self.head as f64 * fps + 1e-4).floor() / fps;
-        let snap = std::sync::Arc::new(self.snapshot());
+        self.start_auto();
+        let snap = self.snapshot();
         if !crate::compose::has_picture(&snap, t) { self.preview = None; self.shared.clear(); self.shown = None; return; }
         // one request in flight; the newest position/edit/resolution is picked up when it returns
         let key = ((t * fps).round() as i64, snap.sig ^ (self.preview_res as u64) << 40 ^ (self.preview_fps as u64) << 52);

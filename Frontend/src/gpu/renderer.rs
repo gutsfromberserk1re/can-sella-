@@ -100,6 +100,7 @@ struct TargetResources {
 /// One WGPU-owned output texture in the Windows WGL share group. It is never
 /// handed to Raylib as an owned texture; the UI releases its slot only after
 /// a producer-side GPU wait is queued, or after glFinish completes its last draw.
+#[cfg_attr(not(windows), allow(dead_code))]
 struct SharedGlTargetSlot {
     width: u32,
     height: u32,
@@ -114,6 +115,7 @@ struct SharedGlTargetSlot {
     ready_fence: usize,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 struct RendererState {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
@@ -246,6 +248,7 @@ static SHARED_GL_DISABLED: AtomicBool = AtomicBool::new(false);
 
 /// Called by the Raylib bridge after InitWindow has made its WGL context current.
 /// Returns false if the renderer was already initialized or the handle is null.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn set_host_gl_context(context: usize, device_context: usize) -> bool {
     if context == 0 || device_context == 0 || GPU.get().is_some() ||
         HOST_GL_CONTEXT.load(Ordering::Acquire) != 0 {
@@ -289,6 +292,7 @@ fn lock_renderer_state() -> Result<MutexGuard<'static, RendererState>, String> {
 
 fn init_state() -> Result<RendererState, String> {
     pollster::block_on(async {
+        #[cfg_attr(not(windows), allow(unused_variables))]
         let host_gl_context = HOST_GL_CONTEXT.load(Ordering::Acquire);
         #[cfg(windows)]
         let host_gl_dc = HOST_GL_DC.load(Ordering::Acquire);
@@ -371,6 +375,7 @@ fn init_state() -> Result<RendererState, String> {
             }
             None => return Err("wgpu could not find a usable GPU adapter".to_string()),
         };
+        #[cfg_attr(not(windows), allow(unused_variables))]
         let initial_info = adapter.get_info();
 
         // The patched WGL HAL joined the host share group at context creation,
@@ -648,14 +653,6 @@ impl GpuPreviewRenderer {
         receiver.recv().map_err(|e| format!("GPU readback channel closed: {e}"))?
     }
 
-    /// Compatibility wrapper for synchronous export callers. Interactive
-    /// preview uses `composite_rgba_async` and publishes the pixels later.
-    pub fn composite_rgba_into(layers: &[GpuLayerFrame<'_>], tw: u32, th: u32, out: &mut Vec<u8>) -> Result<(), String> {
-        let mut pixels = Self::composite_rgba(layers, tw, th)?;
-        out.clear();
-        std::mem::swap(out, &mut pixels);
-        Ok(())
-    }
 
     /// Submit the GPU composite and return immediately with a receiver for its
     /// readback. The command queue is ordered, each request gets its own staging
@@ -1179,6 +1176,7 @@ impl GpuPreviewRenderer {
             slot.in_use && slot.token == frame.slot_token) else {
             return Ok(false);
         };
+        #[cfg_attr(not(windows), allow(unused_variables))]
         let fence = guard.shared_gl_targets[slot_index].ready_fence;
         #[cfg(windows)]
         {
@@ -1199,6 +1197,12 @@ impl GpuPreviewRenderer {
         slot.in_use = false;
         Ok(true)
     }
+
+    #[cfg(not(windows))]
+    pub fn finish_shared_gl_frame(_token: u64) -> Result<bool, String> { Ok(false) }
+
+    #[cfg(not(windows))]
+    pub fn try_release_shared_gl_frame_with_fence(_token: u64, _ui_fence: usize) -> Result<bool, String> { Ok(false) }
 
     /// Fallback when Raylib cannot see WGPU's producer GLsync through the WGL
     /// share group. Finish only the producer context, keeping the same texture

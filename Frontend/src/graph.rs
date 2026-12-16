@@ -1,22 +1,8 @@
-// Keyframe property metadata, curve sampling, and easing presets.
+// Keyframe easing presets and curve sampling. The properties that can be keyframed are
+// listed in `inspect::KF_PROPS`.
 use super::*;
 
-// (group, label, keyframe key, value key, default 0..1, low, high, unit, colour)
-pub type Prop = (&'static str, &'static str, &'static str, &'static str, f32, f32, f32, &'static str, (u8, u8, u8));
-pub const PROPS: [Prop; 7] = [
-    ("Transform", "Position X", "kf.x", "t.x", 0.5, -960., 960., " px", (255, 110, 110)),
-    ("Transform", "Position Y", "kf.y", "t.y", 0.5, -540., 540., " px", (100, 220, 140)),
-    ("Transform", "Scale", "kf.scale", "t.scale", 0.5, 0., 200., "%", (120, 160, 255)),
-    ("Transform", "Rotation", "kf.rot", "t.rot", 0., 0., 360., "\u{00B0}", (250, 190, 80)),
-    ("Transform", "Opacity", "kf.op", "t.op", 1., 0., 100., "%", (190, 130, 250)),
-    ("Crop", "Crop", "kf.crop", "crop", 0., 0., 100., "", (90, 210, 225)),
-    ("Distort", "Distort", "kf.distort", "distort", 0., 0., 100., "", (240, 130, 190)),
-];
 pub const PRESETS: [&str; 5] = ["Linear", "Ease In", "Ease Out", "Ease In Out", "Hold"];
-
-pub fn prop_by_kf(kf: &str) -> Option<Prop> {
-    PROPS.iter().copied().find(|p| p.2 == kf)
-}
 
 fn shape(preset: usize, t: f32) -> f32 {
     match preset {
@@ -39,8 +25,27 @@ pub fn sample(keys: &[(f32, f32)], preset: usize, time: f32) -> f32 {
 }
 
 impl Editor {
-    /// Current normalised value of a property, stored into new keyframes.
+    /// Normalised value a new keyframe on `kf` starts from: what the control shows right now.
     pub fn value_for(&self, kf: &str) -> f32 {
-        PROPS.iter().find(|p| p.2 == kf).map_or(0.5, |p| *self.vals.get(p.3).unwrap_or(&p.4))
+        crate::inspect::kf_prop(kf).map_or(0.5, |p| self.shown(&p.p, Some(p.kf)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn samples_between_keys() {
+        let keys = [(0., 0.), (2., 1.)];
+        assert_eq!(sample(&keys, 0, -1.), 0.);
+        assert!((sample(&keys, 0, 1.) - 0.5).abs() < 1e-6);
+        assert_eq!(sample(&keys, 0, 3.), 1.);
+        // ease in starts slower than linear, ease out faster
+        assert!(sample(&keys, 1, 0.5) < sample(&keys, 0, 0.5));
+        assert!(sample(&keys, 2, 0.5) > sample(&keys, 0, 0.5));
+        // hold keeps the first value until the next key
+        assert_eq!(sample(&keys, 4, 1.99), 0.);
+        assert_eq!(sample(&keys, 4, 2.), 1.);
     }
 }

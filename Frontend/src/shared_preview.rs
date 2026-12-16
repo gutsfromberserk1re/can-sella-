@@ -17,7 +17,9 @@ use eframe::egui::{self, Rect};
 use eframe::egui_glow;
 use eframe::glow::{self, HasContext};
 
-use crate::gpu::{set_host_gl_context, GpuPreviewRenderer, SharedGlPreviewFrame};
+#[cfg(windows)]
+use crate::gpu::set_host_gl_context;
+use crate::gpu::{GpuPreviewRenderer, SharedGlPreviewFrame};
 
 /// Registers eframe's current WGL context with the compositor. Must run before the first
 /// frame is composited, so call it from the app-creation closure before spawning the worker.

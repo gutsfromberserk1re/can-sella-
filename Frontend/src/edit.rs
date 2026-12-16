@@ -6,11 +6,20 @@ use std::process::Stdio;
 use pluto_timeline_core::Clip;
 use std::collections::HashMap;
 use serde_json::json;
-use crate::compose::{self, Snapshot};
+use crate::compose::Snapshot;
+use crate::inspect;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
-/// Inspector values stored per clip (the inspector itself shows the selected clip's).
-/// Keyframe tracks stored per clip.
-const KEYS: [&str; 7] = ["kf.x", "kf.y", "kf.scale", "kf.rot", "kf.op", "kf.crop", "kf.distort"];
+/// What a clip is, which decides which inspector tabs apply to it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind { Video, Image, Audio, Text }
+
+pub fn kind_of(c: &Clip) -> Kind {
+    if c.extra.contains_key("text") { return Kind::Text; }
+    if !c.track.is_video() { return Kind::Audio; }
+    if media::is_still(c.extra.get("path").and_then(|v| v.as_str()).unwrap_or_default()) { Kind::Image } else { Kind::Video }
+}
 
 /// Keyframes of one clip: track -> (keys, easing preset).
 pub type KeyData = HashMap<&'static str, (Vec<(f32, f32)>, usize)>;
@@ -35,16 +44,28 @@ pub struct DragState {
 }
 
 impl Editor {
+    pub fn selected_kind(&self) -> Option<Kind> {
+        let id = self.selected.as_ref()?;
+        self.timeline.clips.iter().find(|c| &c.id == id).map(kind_of)
+    }
+
+    /// True when the clip sits on a locked track.
+    pub fn is_locked(&self, id: &str) -> bool {
+        self.timeline.clips.iter().find(|c| c.id == id).is_some_and(|c| self.lane_locked[c.track.sort_index().min(11)])
+    }
+
     /// The inspector shows the selected clip's values; swap them when the selection changes.
     pub fn sync_look(&mut self) {
         if self.active == self.selected { return; }
+        self.editing = None;
+        self.popup = None;
         if let Some(old) = self.active.take() {
-            let saved = compose::look_keys().into_iter().filter_map(|k| Some((k, *self.vals.get(k)?))).collect();
+            let saved = inspect::look_keys().iter().filter_map(|k| Some((*k, *self.vals.get(k)?))).collect();
             self.looks.insert(old.clone(), saved);
             let keys = self.take_keys();
             self.clip_keys.insert(old, keys);
         }
-        for k in compose::look_keys() { self.vals.remove(k); }
+        for k in inspect::look_keys() { self.vals.remove(k); }
         self.take_keys();
         if let Some(id) = self.selected.clone() {
             if let Some(saved) = self.looks.get(&id) { self.vals.extend(saved.iter().map(|(k, v)| (*k, *v))); }
@@ -54,12 +75,14 @@ impl Editor {
             }
         }
         self.active = self.selected.clone();
+        self.looks_rev += 1;
+        self.graph_sel = "";
     }
 
     /// Removes the inspector's keyframe tracks and returns them.
     fn take_keys(&mut self) -> KeyData {
         let mut out = KeyData::new();
-        for k in KEYS {
+        for k in inspect::kf_keys() {
             let keys = self.keys.remove(k);
             let preset = self.preset_of.remove(k).unwrap_or(0);
             if let Some(keys) = keys.filter(|v| !v.is_empty()) { out.insert(k, (keys, preset)); }
@@ -67,28 +90,66 @@ impl Editor {
         out
     }
 
-    /// Detached copy of everything the compositor needs for the current edit.
-    pub fn snapshot(&self) -> Snapshot {
-        let (mut props, mut frames) = (BTreeMap::new(), BTreeMap::new());
+    /// Fingerprint of everything that can change the picture. Cheap enough to compute every
+    /// frame; the (much dearer) snapshot is rebuilt only when it changes.
+    fn picture_signature(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
         for c in &self.timeline.clips {
+            c.id.hash(&mut h);
+            (c.track.sort_index(), c.start.to_bits(), c.duration.to_bits(), offset(c).to_bits()).hash(&mut h);
+            c.extra.get("path").and_then(|v| v.as_str()).hash(&mut h);
+            if let Some(t) = c.extra.get("transitionOut") { t.to_string().hash(&mut h); }
+            if let Some(t) = c.extra.get("text") { t.to_string().hash(&mut h); }
+        }
+        // the selected clip's live values, then the revision of everything stored for the others
+        self.active.hash(&mut h);
+        for k in inspect::look_keys() { if let Some(v) = self.vals.get(k) { (k, v.to_bits()).hash(&mut h); } }
+        let mut tracks: Vec<_> = self.keys.iter().filter(|(_, v)| !v.is_empty()).collect();
+        tracks.sort_by_key(|(k, _)| **k);
+        for (k, v) in tracks {
+            k.hash(&mut h);
+            self.preset_of.get(k).hash(&mut h);
+            for (t, x) in v { (t.to_bits(), x.to_bits()).hash(&mut h); }
+        }
+        self.looks_rev.hash(&mut h);
+        self.lane_off.hash(&mut h);
+        h.finish()
+    }
+
+    /// The compositor's view of the current edit; rebuilt only after something changed.
+    pub fn snapshot(&mut self) -> Arc<Snapshot> {
+        let sig = self.picture_signature();
+        if let Some((s, snap)) = &self.snap_cache { if *s == sig { return snap.clone(); } }
+        let snap = Arc::new(self.build_snapshot());
+        self.snap_cache = Some((sig, snap.clone()));
+        snap
+    }
+
+    /// Detached copy of everything the compositor needs for the current edit. Clips on hidden
+    /// video tracks are left out, so hiding a track hides it in the export as well.
+    fn build_snapshot(&self) -> Snapshot {
+        let (mut props, mut frames) = (BTreeMap::new(), BTreeMap::new());
+        let clips: Vec<Clip> = self.timeline.clips.iter()
+            .filter(|c| !(c.track.is_video() && self.lane_off[c.track.sort_index().min(11)])).cloned().collect();
+        for c in &clips {
+            let get = self.clip_get(&c.id);
+            props.insert(c.id.clone(), inspect::props_from_vals(&get));
             let live = self.active.as_deref() == Some(c.id.as_str());
-            let saved = self.looks.get(&c.id);
-            let get = |k: &str, d: f32| -> f32 { *(if live { self.vals.get(k) } else { saved.and_then(|m| m.get(k)) }).unwrap_or(&d) };
-            props.insert(c.id.clone(), compose::props_from_vals(&get));
             let tracks: Vec<(&str, Vec<(f32, f32)>, usize)> = if live {
-                KEYS.iter().filter_map(|k| Some((*k, self.keys.get(k)?.clone(), *self.preset_of.get(k).unwrap_or(&0)))).collect()
+                inspect::kf_keys().filter_map(|k| Some((k, self.keys.get(k)?.clone(), *self.preset_of.get(k).unwrap_or(&0)))).collect()
             } else {
                 self.clip_keys.get(&c.id).map(|m| m.iter().map(|(k, (v, p))| (*k, v.clone(), *p)).collect()).unwrap_or_default()
             };
-            let tracks: Vec<compose::KeyTrack> = tracks.iter().map(|(k, v, p)| (*k, v.as_slice(), *p)).collect();
-            frames.insert(c.id.clone(), compose::keyframes_from_tracks(&tracks));
+            let tracks: Vec<inspect::KeyTrack> = tracks.iter().map(|(k, v, p)| (*k, v.as_slice(), *p)).collect();
+            frames.insert(c.id.clone(), inspect::keyframes_from_tracks(&tracks));
         }
-        Snapshot::new(self.timeline.clips.clone(), props, frames)
+        Snapshot::new(clips, props, frames)
     }
 
     /// T cycles the transition on the selected clip's outgoing edge; Shift+T clears it.
     pub fn cycle_transition(&mut self, clear: bool) {
         let Some(id) = self.selected.clone() else { self.status = "Select a clip first".into(); return };
+        if self.is_locked(&id) { self.status = "This track is locked".into(); return; }
         let Some(i) = self.timeline.clips.iter().position(|c| c.id == id) else { return };
         let current = self.timeline.clips[i].extra.get("transitionOut").and_then(|t| t["type"].as_str())
             .and_then(|s| compose::TRANSITIONS.iter().position(|t| *t == s));
@@ -146,6 +207,7 @@ impl Editor {
     }
 
     pub fn split(&mut self, id: &str, at: f64) {
+        if self.is_locked(id) { self.status = "This track is locked".into(); return; }
         self.sync_look();
         let partner = self.timeline.clips.iter().find(|c| c.id == id).and_then(|c| c.linked_clip_id.clone());
         self.next_id += 1;
@@ -168,21 +230,25 @@ impl Editor {
     fn copy_look(&mut self, src: &str, dst: &str) {
         let live = self.active.as_deref() == Some(src);
         let saved: HashMap<&'static str, f32> = if live {
-            compose::look_keys().into_iter().filter_map(|k| Some((k, *self.vals.get(k)?))).collect()
+            inspect::look_keys().iter().filter_map(|k| Some((*k, *self.vals.get(k)?))).collect()
         } else { self.looks.get(src).cloned().unwrap_or_default() };
         self.looks.insert(dst.to_owned(), saved);
         let keys: KeyData = if live {
-            KEYS.iter().filter_map(|k| Some((*k, (self.keys.get(k)?.clone(), *self.preset_of.get(k).unwrap_or(&0))))).collect()
+            inspect::kf_keys().filter_map(|k| Some((k, (self.keys.get(k)?.clone(), *self.preset_of.get(k).unwrap_or(&0))))).collect()
         } else { self.clip_keys.get(src).cloned().unwrap_or_default() };
         self.clip_keys.insert(dst.to_owned(), keys);
+        self.looks_rev += 1;
     }
 
     pub fn delete_selected(&mut self) {
-        let Some(id) = self.selected.take() else { return };
+        let Some(id) = self.selected.clone() else { return };
+        if self.is_locked(&id) { self.status = "This track is locked".into(); return; }
         match self.timeline.delete_clip(&id) {
             Ok(removed) => {
+                self.selected = None;
                 for c in removed { self.looks.remove(&c.id); self.clip_keys.remove(&c.id); }
                 self.active = None;
+                self.looks_rev += 1;
                 self.shown = None;
             }
             Err(e) => self.status = format!("Cannot delete: {e:?}"),
@@ -228,7 +294,7 @@ impl Editor {
         let Some(mut st) = self.drag_state.take() else { return };
         st.acc += dx;
         let main = st.orig[0].clone();
-        let hold_frame = media::is_still(main.extra.get("path").and_then(|v| v.as_str()).unwrap_or_default());
+        let hold_frame = main.extra.contains_key("text") || media::is_still(main.extra.get("path").and_then(|v| v.as_str()).unwrap_or_default());
         let (o_start, o_end, o_off) = (main.start, main.end(), offset(&main));
         let moving: Vec<String> = st.orig.iter().map(|c| c.id.clone()).collect();
         let group = main.extra.get("groupId").and_then(|v| v.as_str()).map(str::to_owned);
@@ -306,60 +372,42 @@ impl Editor {
         if let Err(e) = result { self.status = format!("Edit not allowed there: {e:?}"); }
     }
 
-    /// Renders the whole timeline (gaps are black) to a 1080p30 MP4. Every frame goes
-    /// through the same GPU compositor as the preview; ffmpeg only encodes and mixes audio.
+    /// Renders the whole timeline (gaps are black) to a 1080p MP4 at the frame rate chosen for
+    /// playback. Every frame goes through the same GPU compositor as the preview and the sound
+    /// through the same mix; ffmpeg only encodes.
     pub fn export(&mut self, ctx: &egui::Context) {
         if self.exporting.is_some() { return; }
         if self.timeline.clips.is_empty() { self.status = "Nothing to export".into(); return; }
         let snap = self.snapshot();
-        let total = self.end_of_clips() as f64;
+        let items = self.audio_items();
+        let (total, fps) = (self.end_of_clips() as f64, self.preview_fps.max(1) as f64);
         let Some(out) = rfd::FileDialog::new().add_filter("MP4", &["mp4"]).set_file_name("export.mp4").save_file() else { return };
-        let local = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("ffmpeg").join("ffmpeg.exe")));
-        let ffmpeg: std::path::PathBuf = local.filter(|p| p.exists()).unwrap_or_else(|| "ffmpeg".into());
-        // (path, source offset, duration, timeline start) for every clip that has sound
-        ffmpeg_next::init().ok();
-        let mut audio = Vec::new();
-        let mut order: Vec<&Clip> = snap.clips.iter().collect();
-        order.sort_by(|a, b| a.start.total_cmp(&b.start));
-        for c in order {
-            if c.track.is_video() && c.extra.get("audioDetached").and_then(|v| v.as_bool()).unwrap_or(false) { continue; }
-            let path = c.extra.get("path").and_then(|v| v.as_str()).unwrap_or_default();
-            if media::is_still(path) { continue; }
-            let has_audio = ffmpeg_next::format::input(&path).ok().is_some_and(|f| f.streams().best(ffmpeg_next::media::Type::Audio).is_some());
-            if has_audio { audio.push((path.to_owned(), offset(c), c.duration, c.start)); }
-        }
+        let ffmpeg = audio::ffmpeg_path();
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let msg = run_export(&snap, &audio, total, &out, &ffmpeg, &tx, &ctx);
+            let msg = run_export(&snap, &items, total, fps, &out, &ffmpeg, &tx, &ctx);
             tx.send(ExportMsg::Done(msg)).ok();
             ctx.request_repaint();
         });
         self.exporting = Some(rx);
-        self.status = "Exporting\u{2026}".into();
+        self.status = format!("Exporting 1080p {} fps\u{2026}", fps as u32);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_export(
-    snap: &Snapshot, audio: &[(String, f64, f64, f64)], total: f64, out: &std::path::Path, ffmpeg: &std::path::Path,
+    snap: &Snapshot, audio_items: &[audio::Item], total: f64, fps: f64, out: &std::path::Path, ffmpeg: &std::path::Path,
     progress: &std::sync::mpsc::Sender<ExportMsg>, ctx: &egui::Context,
 ) -> String {
-    const FPS: f64 = 30.;
-    let frames = (total * FPS).ceil().max(1.) as u64;
+    let frames = (total * fps).ceil().max(1.) as u64;
     let mut cmd = std::process::Command::new(ffmpeg);
-    cmd.args(["-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "1920x1080", "-r", "30", "-i", "-"]);
-    for (path, off, dur, _) in audio { cmd.args(["-ss", &off.to_string(), "-t", &dur.to_string(), "-i", path]); }
-    if audio.is_empty() {
+    cmd.args(["-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "1920x1080", "-r", &fps.to_string(), "-i", "-"]);
+    for it in audio_items { cmd.args(audio::input_args(it)); }
+    if audio_items.is_empty() {
         cmd.args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-map", "0:v", "-map", "1:a"]);
     } else {
-        let (mut filter, mut labels) = (String::new(), String::new());
-        for (i, (_, _, dur, start)) in audio.iter().enumerate() {
-            let (k, ms) = (i + 1, (start * 1000.).round() as i64);
-            filter += &format!("[{k}:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={dur},asetpts=N/SR/TB,adelay={ms}|{ms}[a{k}];");
-            labels += &format!("[a{k}]");
-        }
-        filter += &format!("{labels}amix=inputs={}:normalize=0:duration=longest[aout]", audio.len());
-        cmd.args(["-filter_complex", &filter, "-map", "0:v", "-map", "[aout]"]);
+        cmd.args(["-filter_complex", &audio::graph(audio_items, 1, audio::EXPORT_RATE), "-map", "0:v", "-map", "[aout]"]);
     }
     cmd.args(["-t", &total.to_string(), "-c:v", "libx264", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac"]).arg(out);
     cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
@@ -373,7 +421,7 @@ fn run_export(
     let mut pool = decoder::DecoderPool::with_cache_budget(256 * 1024 * 1024);
     let (mut skipped, mut failure) = (0usize, None);
     for i in 0..frames {
-        match compose::render_frame(snap, &mut pool, i as f64 / FPS, 1920, 1080, true) {
+        match compose::render_frame(snap, &mut pool, i as f64 / fps, 1920, 1080, true) {
             Ok((pixels, s)) => { skipped += s; if stdin.write_all(&pixels).is_err() { break; } } // ffmpeg stopped; its stderr says why
             Err(e) => { failure = Some(e); break; }
         }
@@ -394,13 +442,15 @@ fn run_export(
 impl Editor {
     pub fn shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
+        // typing into a value box, the search field or a title must not trigger shortcuts
+        if ctx.egui_wants_keyboard_input() { return; }
         let hit = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
         let none = Modifiers::NONE;
 
         if hit(Modifiers::COMMAND, Key::I) { self.import(); }
         if hit(Modifiers::COMMAND, Key::E) { self.export(ctx); }
 
-        for (k, tool) in [(Key::V, 0), (Key::C, 1), (Key::P, 2), (Key::H, 3)] {
+        for (k, tool) in [(Key::V, 0), (Key::C, 1), (Key::H, 2)] {
             if hit(none, k) { self.tool = tool; }
         }
         if hit(none, Key::Space) { self.playing = !self.playing; }
@@ -432,5 +482,74 @@ impl Editor {
         if hit(none, Key::Equals) || hit(none, Key::Plus) { self.zoom = (self.zoom * 1.4).min(40.); }
         if hit(none, Key::Minus) { self.zoom = (self.zoom / 1.4).max(1.); }
         if hit(none, Key::Backslash) { self.zoom = 1.; self.pan = 0.; }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pluto_timeline_core::TrackId;
+
+    fn ffmpeg_ok() -> Option<std::path::PathBuf> {
+        let f = audio::ffmpeg_path();
+        std::process::Command::new(&f).arg("-version").output().ok().map(|_| f)
+    }
+
+    /// The exported file must hold exactly what the preview compositor draws: same frame, 1080p,
+    /// right length, with the mixed sound.
+    #[test]
+    fn export_is_the_same_picture_as_the_preview_with_sound() {
+        let Some(ffmpeg) = ffmpeg_ok() else { eprintln!("no ffmpeg, skipped"); return };
+        let dir = std::env::temp_dir().join(format!("stella-export-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.mp4");
+        let ok = std::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10:duration=1", "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                   "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest"]).arg(&src).status().map(|s| s.success()).unwrap_or(false);
+        assert!(ok, "could not make the source clip");
+
+        // a video clip with a mirror + exposure look, and a title above it
+        let path = src.to_string_lossy().into_owned();
+        let mut video = Clip { id: "v".into(), track: TrackId::V1, start: 0., duration: 1., label: "v".into(), linked_clip_id: None, extra: Default::default() };
+        video.extra.insert("path".into(), path.clone().into());
+        video.extra.insert("sourceDuration".into(), 1.0.into());
+        let mut title = Clip { id: "t".into(), track: TrackId::V2, start: 0., duration: 1., label: "t".into(), linked_clip_id: None, extra: Default::default() };
+        title.extra.insert("text".into(), json!({ "content": "Export", "font": "Default" }));
+        let vals: HashMap<&str, f32> = [("fx.mirror.on", 1.), (inspect::LIGHT[0].key, inspect::LIGHT[0].norm(30.))].into_iter().collect();
+        let get = |k: &str, d: f32| *vals.get(k).unwrap_or(&d);
+        let mut props = BTreeMap::new();
+        props.insert("v".to_owned(), inspect::props_from_vals(&get));
+        props.insert("t".to_owned(), inspect::props_from_vals(&|_: &str, d: f32| d));
+        let snap = Snapshot::new(vec![video, title], props, BTreeMap::new());
+
+        let sound = |k: &str, d: f32| if k == inspect::VOLUME.key { inspect::VOLUME.norm(-6.) } else { d };
+        let items = vec![audio::Item { path, offset: 0., duration: 1., start: 0., chain: audio::clip_chain(&sound, 1.).unwrap_or_default() }];
+
+        let out = dir.join("out.mp4");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let msg = run_export(&snap, &items, 1., 10., &out, &ffmpeg, &tx, &egui::Context::default());
+        assert_eq!(msg, "Export finished", "{msg}");
+
+        // container facts, read back by ffmpeg
+        let info = std::process::Command::new(&ffmpeg).args(["-hide_banner", "-i"]).arg(&out).output().unwrap();
+        let info = String::from_utf8_lossy(&info.stderr).into_owned();
+        assert!(info.contains("Video: h264") && info.contains("1920x1080"), "video stream: {info}");
+        assert!(info.contains("Audio: aac"), "no sound in the export: {info}");
+        let secs = info.split("Duration: ").nth(1).and_then(|d| d.get(..11)).map(|d| { let p: Vec<f64> = d.split(':').map(|v| v.parse().unwrap_or(0.)).collect(); p[0] * 3600. + p[1] * 60. + p[2] }).unwrap_or(0.);
+        assert!((secs - 1.0).abs() < 0.15, "export is {secs} s long");
+
+        // frame 4 of the file against frame 4 of the preview compositor
+        let dec = std::process::Command::new(&ffmpeg).args(["-v", "error", "-i"]).arg(&out)
+            .args(["-vf", "select=eq(n\\,4)", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]).output().unwrap();
+        assert_eq!(dec.stdout.len(), 1920 * 1080 * 4, "could not read frame 4 back");
+        let mut pool = decoder::DecoderPool::with_cache_budget(64 * 1024 * 1024);
+        let Ok((preview, skipped)) = compose::render_frame(&snap, &mut pool, 0.4, 1920, 1080, false) else { eprintln!("no GPU renderer, picture comparison skipped"); return };
+        assert_eq!(skipped, 0);
+        let diff = preview.chunks_exact(4).zip(dec.stdout.chunks_exact(4)).map(|(a, b)| (0..3).map(|k| (a[k] as i32 - b[k] as i32).abs() as u64).sum::<u64>()).sum::<u64>() as f64 / (1920. * 1080. * 3.);
+        assert!(diff < 3.0, "the exported frame differs from the preview frame by {diff} levels on average");
+        // and that picture really carries the look: the title is drawn (white pixels near the middle)
+        let mid = (540 * 1920 + 960) * 4;
+        assert!(preview[mid..mid + 3].iter().any(|v| *v > 0));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

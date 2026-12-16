@@ -23,6 +23,9 @@ wgpu-hal = { version = "=0.19.4", default-features = false }
 pollster = "0.3"
 bytemuck = { version = "1.15", features = ["derive"] }
 rfd = "0.15"
+# preview sound output and title rasterising
+cpal = "0.15"
+fontdue = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 glow = "=0.13.1"

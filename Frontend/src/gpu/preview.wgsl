@@ -55,6 +55,8 @@ struct Params {
     fx10:  vec4<f32>, // grain_amount, grain_size_px, roughness, reserved
     fx11:  vec4<f32>, // CRT amount, scan spacing px, curvature, tint hue degrees
     fx12:  vec4<f32>, // halation amount, radius px, highlight threshold, warmth
+    levels: vec4<f32>, // black, white, gamma, active
+    curves: array<vec4<f32>, 36>, // rgb, red, green, blue curves, 33 samples each (nine vec4 per channel)
     mask0: vec4<f32>, // clip mask: enabled, point count
     mask_points: array<vec4<f32>, 256>, // clip-local polygon points (xy)
     adjustment_mask0: vec4<f32>, // effect-only mask: enabled, point count
@@ -287,6 +289,32 @@ fn hsl_range_weight(source: vec3<f32>, center: f32) -> f32 {
     return (1.0 - smoothstep(15.0, 45.0, distance)) * smoothstep(0.02, 0.15, mx - mn);
 }
 
+// Value of one channel's curve (0 = rgb, 1 = red, 2 = green, 3 = blue) at x.
+fn curve_at(ch: u32, x: f32) -> f32 {
+    let t = clamp(x, 0.0, 1.0) * 32.0;
+    let i = min(u32(t), 31u);
+    let f = t - f32(i);
+    let base = ch * 9u;
+    let j = i + 1u;
+    let a = u.curves[base + (i >> 2u)][i & 3u];
+    let b = u.curves[base + (j >> 2u)][j & 3u];
+    return mix(a, b, f);
+}
+
+// Master curve first, then the individual red / green / blue curves.
+fn curve_apply(c: vec3<f32>) -> vec3<f32> {
+    let r = curve_at(0u, c.r);
+    let g = curve_at(0u, c.g);
+    let b = curve_at(0u, c.b);
+    return vec3<f32>(curve_at(1u, r), curve_at(2u, g), curve_at(3u, b));
+}
+
+// Row index (in 1080p reference rows) of tap `i` of 6 spread over one output pixel. Averaging the
+// taps keeps rows that are thinner than a pixel from aliasing when the preview runs below 1080p.
+fn row_tap(lin_y: f32, ref_h: f32, foot: f32, i: i32) -> f32 {
+    return floor(lin_y * ref_h + ((f32(i) + 0.5) / 6.0 - 0.5) * foot);
+}
+
 fn apply_grade_effects(
     initial_col: vec3<f32>,
     lin: vec2<f32>,
@@ -426,6 +454,17 @@ fn apply_grade_effects(
         col = sat3(col + p.bal_s.xyz * w_s + p.bal_m.xyz * w_m + p.bal_h.xyz * w_h);
     }
 
+    // Levels (black / white point, gamma) then curves: tone shaping after the colour work.
+    if (u.levels.w > 0.5) {
+        let range = max(u.levels.y - u.levels.x, 0.004);
+        let scaled = clamp((col - vec3<f32>(u.levels.x, u.levels.x, u.levels.x)) / range, vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(1.0, 1.0, 1.0));
+        let inv = 1.0 / max(u.levels.z, 0.05);
+        col = pow(scaled, vec3<f32>(inv, inv, inv));
+    }
+    if (u.fx3.z > 0.5) {
+        col = curve_apply(col);
+    }
+
     // ---------------------------------------------------------------- effects
     // vignette (negative = lightens the edges)
     if (abs(p.fx1.y) > 0.001) {
@@ -470,11 +509,14 @@ fn apply_grade_effects(
 
     // scanlines
     if (p.fx5.z > 0.5) {
-        let row = floor(lin.y * ref_px.y);
-        let rr = row - p.fx5.z * floor(row / p.fx5.z);
-        if (rr < 1.0) {
-            col = col * (1.0 - p.fx5.w);
+        let foot = max(fwidth(lin.y) * ref_px.y, 0.001);
+        var dark = 0.0;
+        for (var i = 0; i < 6; i = i + 1) {
+            let row = row_tap(lin.y, ref_px.y, foot, i);
+            let rr = row - p.fx5.z * floor(row / p.fx5.z);
+            dark = dark + select(0.0, 1.0, rr < 1.0);
         }
+        col = col * (1.0 - p.fx5.w * dark / 6.0);
     }
 
     // CRT phosphor tint and row structure. The hue is user-selectable, and
@@ -485,8 +527,16 @@ fn apply_grade_effects(
         let lum = luma(col);
         let phosphor = vec3<f32>(0.10, 0.11, 0.14) + crt_hue * (0.30 + lum * 0.70);
         let tinted = mix(col, col * 0.52 + phosphor * 0.70, crt_amount * 0.72);
-        let row = floor(lin.y * ref_px.y);
-        let scan = 0.90 + 0.10 * cos(row * 3.14159265);
+        // Rows repeat every `Line Spacing` reference pixels (1080p units, like the Scanlines
+        // effect): one bright row, the rest dimmed along a cosine.
+        let period = max(p.fx11.y, 1.0);
+        let foot = max(fwidth(lin.y) * ref_px.y, 0.001);
+        var beam = 0.0;
+        for (var i = 0; i < 6; i = i + 1) {
+            beam = beam + 0.5 + 0.5 * cos(6.28318531 * row_tap(lin.y, ref_px.y, foot, i) / period);
+        }
+        beam = beam / 6.0;
+        let scan = 0.72 + 0.28 * beam;
         col = sat3(tinted * mix(1.0, scan, crt_amount * 0.9));
     }
 
@@ -513,11 +563,12 @@ fn apply_grade_effects(
         col = sat3(col + vec3<f32>(p.fx8.y, p.fx8.y * (0.25 + p.fx8.z * 0.2), p.fx8.y * (1.0 - p.fx8.z) * 0.25) * hot);
     }
 
-    // Stable, frame-independent film grain. Pixel size and roughness control
-    // the noise cell scale and distribution without introducing temporal crawl.
+    // Film grain: Size is 1..8 reference pixels (1080p units, so it looks the same at any preview
+    // size), Roughness the strength of the contrast of the noise. It changes 24 times a second.
     if (p.fx10.x > 0.0001) {
-        let grain_size = max(1.0, p.fx10.y);
-        let cell = floor(screen_uv * target_size / grain_size);
+        let grain_size = max(1.0, (1.0 + (p.fx10.y - 1.0) / 99.0 * 7.0) * target_size.y / 1080.0);
+        let frame = floor(time_sec * 24.0);
+        let cell = floor(screen_uv * target_size / grain_size) + vec2<f32>(frame * 37.0, frame * 17.0);
         let seed = dot(cell, vec2<f32>(12.9898, 78.233));
         let random_value = fract(sin(seed) * 43758.5453) * 2.0 - 1.0;
         let rough = mix(0.55, 1.35, p.fx10.z);
